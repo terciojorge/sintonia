@@ -11,7 +11,7 @@ var saveT = {};
 function saveSoon(k) { clearTimeout(saveT[k]); saveT[k] = setTimeout(function () { save(k, S[k]); }, 2000); }
 
 var DEFAULT_CFG = { type: 'xtream', server: '', user: '', pass: '', m3u: '', liveFormat: 'm3u8', quality: 'fhd265',
-  tmdbKey: '', omdbKey: '', osKey: '', prefAudio: 'en', prefSub: 'pt-br', subSize: 48, adultLock: true, pin: '0000', remMin: 10, rateSrc: 'auto', wyzieKey: '' };
+  tmdbKey: '', omdbKey: '', osKey: '', prefAudio: 'en', prefSub: 'pt-br', subSize: 48, adultLock: true, pin: '0000', remMin: 10, rateSrc: 'auto', wyzieKey: '', nextMode: '30' };
 var S = {
   cfg: Object.assign({}, DEFAULT_CFG, load('cfg', {})),
   live: [], liveCats: [], movies: [], movieCats: [], series: [], seriesCats: [],
@@ -1264,6 +1264,8 @@ function setPanel(sec) {
     row('Legenda Preferida', seg('prefSub', [['pt-br', 'Português'], ['en', 'Inglês']]));
   if (sec === 'library') return '<h2 class="settitle">Filmes e Séries</h2>' +
     row('Classificação', '<button class="f btn dropbtn" id="rateSrc"><span>' + esc(rateLabel()) + '</span><i></i></button>') +
+    row('Próximo Episódio', seg('nextMode', NEXT_MODES)) +
+    '<p class="note">Vale Só para Séries. Episódios Curtos Só Avançam no Final Real, para Não Serem Cortados.</p>' +
     row('Histórico', '<button class="f btn" id="clearSeen">Limpar Assistidos</button>');
   if (sec === 'keys') return '<h2 class="settitle">Chaves de API</h2>' +
     '<p class="note">Cada Chave Fica Salva Só na TV. TMDB e OMDb Trazem Capas e Notas; Wyzie e OpenSubtitles Buscam Legendas. Deixe um Campo Vazio e Salve para Apagar a Chave.</p>' +
@@ -1830,7 +1832,7 @@ function play(item, opts) {
   P.tv = !!(opts.mini || opts.tv);
   $('#player').classList.toggle('mini', !!opts.mini);
   P.posKey = item.kind === 'live' || item.adult ? null : (P.ep ? 'ep:' + P.ep.id : item.kind + ':' + item.id);
-  P.seek = null; P.resumed = !!opts.fromStart; P.subIdx = -1; P.cur = null; P.mediaRetry = 0; P.markStart = null; P.introDone = false; P.nextCancel = false; P.nextHold = false; P.cardAt = null; P.autoSubDone = false;
+  P.seek = null; P.resumed = !!opts.fromStart; P.subIdx = -1; P.cur = null; P.mediaRetry = 0; P.markStart = null; P.introDone = false; P.nextCancel = false; P.nextHold = false; P.cardAt = null; P.ended = false; P.autoSubDone = false;
   clearExtSubs(); hideCard(); $('#skipIntro').classList.add('hidden');
   restoreSub();
   var vs = item.kind === 'live' && item.variants ? item.variants : null;
@@ -1896,7 +1898,7 @@ function bindVideo(v) {
     else if (saved && saved.t > 60 && saved.t < v.duration - 120) { v.currentTime = saved.t; toast('Continuando de ' + fmtTime(saved.t)); }
   });
   v.addEventListener('error', function () { if (v !== video || hls || !v.getAttribute('src')) return; nextAttempt(); });
-  v.addEventListener('ended', function () { if (P.ep && nextEp() && !P.nextCancel) goNext(); else { finish(); closePlayer(); } });
+  v.addEventListener('ended', onVideoEnded);
   v.addEventListener('timeupdate', onTime);
 }
 var lastPosSave = 0;
@@ -1980,27 +1982,62 @@ function loadEPG(item) {
 }
 
 /* ---- next episode card + new season notice ---- */
+/* Modo escolhido nos Ajustes (S.cfg.nextMode):
+ *   off = não avança sozinho · ask = pergunta antes de avançar · 10 / 30 / 60 = avança nos últimos N segundos */
+var NEXT_MODES = [['off', 'Desativado'], ['ask', 'Perguntar'], ['10', 'Últimos 10 s'], ['30', 'Últimos 30 s'], ['60', 'Último 1 min']];
+var NEXT_MIN_DUR = 180;   // episódio com menos de 3 min nunca é antecipado
+var NEXT_DUR_FACTOR = 6;  // a janela final nunca passa de 1/6 do episódio (60 s só em episódios com 6 min ou mais)
+var NEXT_ASK_TAIL = 30;   // no modo "Perguntar" a pergunta aparece nos últimos 30 s
+var NEXT_COUNT_MAX = 10;  // contagem regressiva do cartão (nos modos de segundos), em s
+function nextMode() { var m = String(S.cfg.nextMode); return NEXT_MODES.some(function (o) { return o[0] === m; }) ? m : '30'; }
+/* Janela final (em segundos) em que o cartão do próximo episódio aparece, ou 0 = só no fim real do episódio.
+ * REGRA PARA EPISÓDIOS CURTOS: o gatilho antecipado só vale se a duração for >= max(3 min, 6 × N).
+ * Ex.: N=10 e N=30 pedem 3 min; N=60 pede 6 min. Abaixo disso nada é antecipado: o episódio toca até o final
+ * e só então avança (ou pergunta). Assim um episódio de 5 min nunca perde o final por causa do atalho. */
+function nextWindow(d) {
+  var m = nextMode(); if (m === 'off') return 0;
+  var n = m === 'ask' ? NEXT_ASK_TAIL : +m;
+  return d >= Math.max(NEXT_MIN_DUR, n * NEXT_DUR_FACTOR) ? n : 0;
+}
 function nextEp() { return P.ep && P.list && P.list[P.index + 1] || null; }
 function hideCard() { $('#nextCard').classList.add('hidden'); P.cardAt = null; }
 function cardOpen() { return !$('#nextCard').classList.contains('hidden'); }
+/* Mostra o cartão (miniatura, título e dicas). `t` é a posição atual, base da contagem regressiva. */
+function showNextCard(n, t) {
+  if (P.cardAt != null) return;
+  P.cardAt = t; P.cardShownAt = Date.now();
+  var map = S.stills[P.item.id + '|' + n.season], th = $('#nextThumb'), ask = nextMode() === 'ask';
+  if (map && map[n.num]) th.src = map[n.num]; else th.removeAttribute('src');
+  setText('#nextTitle', 'T' + n.season + ' · E' + n.num + ' · ' + n.title);
+  setText('#nextHint', ask ? 'OK: Próximo Episódio · Voltar: Continuar Assistindo' : 'OK: Assistir Agora · Voltar: Cancelar');
+  setText('#nextCount', ask ? 'Ir para o Próximo Episódio?' : '');
+  $('#nextCard').classList.remove('hidden');
+}
 function tickNext(t, d) {
-  var n = nextEp();
-  if (!n || d < 45) return;
-  if (d - t > 41) { if (P.cardAt != null) hideCard(); P.nextCancel = false; P.nextHold = false; return; }
+  var n = nextEp(), w = nextWindow(d);
+  if (!n || !w) return;
+  if (d - t > w) { if (P.cardAt != null) hideCard(); P.nextCancel = false; P.nextHold = false; return; }
   if (P.nextCancel) return;
-  if (P.cardAt == null) {
-    P.cardAt = t;
-    var map = S.stills[P.item.id + '|' + n.season], th = $('#nextThumb');
-    if (map && map[n.num]) th.src = map[n.num]; else th.removeAttribute('src');
-    setText('#nextTitle', 'T' + n.season + ' · E' + n.num + ' · ' + n.title);
-    $('#nextCard').classList.remove('hidden');
-  }
+  showNextCard(n, t);
+  if (nextMode() === 'ask') return; // pergunta: só OK avança; sem OK o episódio toca até o fim
   if (P.nextHold) return; // the viewer touched the remote: only OK or the episode's end moves on
-  var left = Math.ceil(10 - (t - P.cardAt));
+  var left = Math.ceil(Math.min(NEXT_COUNT_MAX, Math.ceil(w / 2)) - (t - P.cardAt));
   if (left <= 0) { goNext(); return; }
   setText('#nextCount', 'Próximo Episódio em ' + left + ' s');
 }
-function cancelNext() { P.nextCancel = true; hideCard(); }
+/* Voltar no cartão: continua assistindo (e o episódio não avança sozinho); se o vídeo já terminou, fecha o player. */
+function cancelNext() {
+  P.nextCancel = true; hideCard();
+  if (P.ended) { finish(); closePlayer(); }
+}
+/* O vídeo chegou ao fim de verdade: segue o modo escolhido. */
+function onVideoEnded() {
+  P.ended = true;
+  var n = nextEp(), mode = nextMode();
+  if (!n || mode === 'off' || P.nextCancel) { finish(); closePlayer(); return; }
+  if (mode === 'ask') { showNextCard(n, video.currentTime || 0); return; } // espera a resposta (OK ou Voltar)
+  goNext();
+}
 function goNext() {
   var n = nextEp(); if (!n) return;
   var newSeason = n.season !== P.ep.season;
@@ -2696,9 +2733,10 @@ document.addEventListener('keydown', function (e) {
 
   if (inPlayer) {
     var osdOn = $('#player').classList.contains('osd-on'), live = P.item && P.item.kind === 'live';
-    if (k === K.ENTER && cardOpen()) { e.preventDefault(); goNext(); return; }
+    // OK logo no instante em que o cartão aparece costuma ser o OK de outra ação: espera 0,8 s para não avançar sem querer
+    if (k === K.ENTER && cardOpen()) { e.preventDefault(); if (Date.now() - P.cardShownAt > 800) goNext(); return; }
     // any other key during the countdown stops it; the key still does its own job
-    if (cardOpen() && !P.nextHold) { P.nextHold = true; setText('#nextCount', 'Contagem Parada · OK: Próximo Episódio'); }
+    if (cardOpen() && !P.nextHold && nextMode() !== 'ask') { P.nextHold = true; setText('#nextCount', 'Contagem Parada · OK: Próximo Episódio'); }
     if (k === K.PLAY || k === K.PAUSE || k === K.PLAYPAUSE) { playerAction('play'); e.preventDefault(); return; }
     if (!live && (k === K.FF || k === K.RW)) { scrubKey(k, k === K.FF ? 1 : -1); return; }
     if (k === K.STOP) { if (P.tv) leaveFull(); else closePlayer(); return; }
