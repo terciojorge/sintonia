@@ -48,12 +48,14 @@ jobs:
         run: |
           if [ -n "$CHAVE" ]; then echo "tem=true" >> "$GITHUB_OUTPUT"; else echo "tem=false" >> "$GITHUB_OUTPUT"; echo "::warning::Segredo KEYSTORE_BASE64 ausente: o APK não será publicado (só a interface)."; fi
 
+      # O projeto pede JDK 25 para o próprio Gradle (gradle/gradle-daemon-jvm.properties). Com o 25 já instalado aqui o
+      # Gradle o usa direto, sem baixar nada nem depender de plugin de provisionamento.
       - name: Instalar o Java
         if: steps.chave.outputs.tem == 'true'
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '21'
+          java-version: '25'
 
       - name: Compilar o APK
         id: compilar
@@ -68,7 +70,7 @@ jobs:
           # versionCode = minutos desde 01/01/2026 (+1000): igual à regra do build.gradle.kts, sempre crescente
           codigo=$(( 1000 + ($(date +%s) - 1767225600) / 60 ))
           export APK_VERSION_CODE="$codigo"
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          { yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses; } > /dev/null 2>&1 || true
           cd android-app
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon --console=plain
