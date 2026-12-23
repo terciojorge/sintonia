@@ -2,6 +2,17 @@ plugins {
     alias(libs.plugins.android.application)
 }
 
+/*
+ * Código de versão do APK (versionCode). A atualização automática do app só instala um APK de código MAIOR que o
+ * instalado, então ele precisa crescer a cada compilação, seja na CI (GitHub Actions) ou aqui no computador.
+ * Por isso vem do relógio: minutos desde 01/01/2026 (+1000). A CI pode fixar o valor com APK_VERSION_CODE.
+ */
+abstract class CodigoDaVersao : ValueSource<Int, ValueSourceParameters.None> {
+    override fun obtain(): Int = (1000 + (System.currentTimeMillis() / 1000 - 1_767_225_600L) / 60).toInt()
+}
+val codigoDaVersao: Int = providers.environmentVariable("APK_VERSION_CODE").map { it.toInt() }
+    .orElse(providers.of(CodigoDaVersao::class.java) {}).get()
+
 android {
     namespace = "com.example.my_fire_iptv"
     compileSdk {
@@ -12,8 +23,8 @@ android {
         applicationId = "com.example.my_fire_iptv"
         minSdk = 24
         targetSdk = 37
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = codigoDaVersao
+        versionName = "1.0.$codigoDaVersao"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

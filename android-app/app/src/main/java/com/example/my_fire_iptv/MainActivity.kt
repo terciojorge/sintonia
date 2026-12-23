@@ -29,6 +29,7 @@ import android.webkit.WebViewClient
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
+import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
@@ -117,6 +118,12 @@ class MainActivity : AppCompatActivity() {
 
     /** Diálogo de digitação aberto no momento (só um por vez); `null` quando não há nenhum. */
     private var dialogoTeclado: AlertDialog? = null
+
+    /** Diálogo "Atualização do app" aberto agora (só um por vez). */
+    private var dialogoApk: AlertDialog? = null
+
+    /** `versionCode` do APK que o usuário respondeu "Depois": não pergunta de novo nesta abertura do app. */
+    private var versaoApkAdiada = -1L
 
     /** A interface web já avisou, por [SintoniaBridge.interfaceCarregada], que iniciou de verdade? */
     @Volatile
@@ -226,6 +233,9 @@ class MainActivity : AppCompatActivity() {
 
         // Verificação periódica (24 h) da interface nova no GitHub Pages; já agendada = mantida.
         AtualizacaoInterfaceWorker.agendar(applicationContext)
+
+        // APK novo baixado pelo Worker enquanto o app está aberto: oferece a instalação na hora.
+        AtualizacaoApk.aoFicarPronto = { handlerPrincipal.post { oferecerAtualizacaoApk() } }
     }
 
     // ------------------------------------------------------------------------------------------
@@ -280,6 +290,7 @@ class MainActivity : AppCompatActivity() {
      * `window.sintoniaResultadoAtualizacao(estado, detalhe)`.
      */
     private fun verificarAtualizacaoAgora() {
+        versaoApkAdiada = -1L // quem pede a verificação quer ver a oferta, mesmo que tenha dito "Depois" antes
         // OneTimeWorkRequest com manual=true: roda na hora e devolve o resultado à tela (ver criarPedidoManual).
         val pedido = AtualizacaoInterfaceWorker.criarPedidoManual()
         val trabalhos = WorkManager.getInstance(applicationContext)
@@ -518,6 +529,58 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ------------------------------------------------------------------------------------------
+    // Atualização do próprio APK (o download é feito pelo Worker; ver [AtualizacaoApk])
+    // ------------------------------------------------------------------------------------------
+
+    /**
+     * Se há um APK novo baixado, pergunta "Atualizar agora / Depois". Nunca interrompe um vídeo, a digitação,
+     * outro diálogo, nem aparece antes de a interface carregar. Pode ser chamada várias vezes sem empilhar diálogos.
+     */
+    private fun oferecerAtualizacaoApk() {
+        if (isFinishing || isDestroyed || !paginaCarregada) return
+        if (EstadoReproducao.reproduzindo || dialogoApk?.isShowing == true || dialogoTeclado?.isShowing == true) return
+        val pronto = AtualizacaoApk.apkPronto(this) ?: return
+        if (pronto.versionCode == versaoApkAdiada) return
+
+        val dialogo = AlertDialog.Builder(this)
+            .setTitle("Atualização do app")
+            .setMessage(
+                "Há uma versão nova do Sintonia (${pronto.versionName}) pronta para instalar.\n\n" +
+                    "O app fecha e abre de novo sozinho. Sua lista, favoritos e perfis são mantidos."
+            )
+            .setPositiveButton("Atualizar agora") { _, _ -> iniciarInstalacaoApk() }
+            .setNegativeButton("Depois") { _, _ -> versaoApkAdiada = pronto.versionCode }
+            .create()
+        // Voltar também é "Depois"; assim o aviso não reaparece a cada tela até o app ser reaberto.
+        dialogo.setOnCancelListener { versaoApkAdiada = pronto.versionCode }
+        dialogo.setOnDismissListener { if (dialogoApk === dialogo) dialogoApk = null }
+        dialogoApk = dialogo
+        dialogo.show()
+    }
+
+    /** O usuário aceitou: entrega o APK ao instalador do sistema ou guia pela permissão que falta. */
+    private fun iniciarInstalacaoApk() {
+        when (AtualizacaoApk.instalar(this)) {
+            AtualizacaoApk.Instalacao.INICIADA -> Unit // o Android abre a confirmação; o app é reiniciado ao terminar
+            AtualizacaoApk.Instalacao.SEM_PERMISSAO ->
+                Toast.makeText(this, "Ative \"Permitir desta fonte\" para o Sintonia e volte ao app.", Toast.LENGTH_LONG).show()
+            AtualizacaoApk.Instalacao.SEM_TELA_DE_PERMISSAO ->
+                AlertDialog.Builder(this)
+                    .setTitle("Permissão necessária")
+                    .setMessage(
+                        "Para o app se atualizar, libere a instalação de apps desconhecidos para o Sintonia:\n\n" +
+                            "Configurações > Meu Fire TV > Opções do desenvolvedor > Instalar apps desconhecidos > Sintonia."
+                    )
+                    .setPositiveButton(android.R.string.ok, null)
+                    .show()
+            AtualizacaoApk.Instalacao.SEM_APK ->
+                Toast.makeText(this, "A atualização não está mais disponível.", Toast.LENGTH_LONG).show()
+            AtualizacaoApk.Instalacao.ERRO ->
+                Toast.makeText(this, "Não foi possível iniciar a atualização do app.", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------
     // Servidor de pareamento (NanoHTTPD)
     // ------------------------------------------------------------------------------------------
 
@@ -615,6 +678,7 @@ class MainActivity : AppCompatActivity() {
             override fun onPageFinished(view: WebView, url: String) {
                 paginaCarregada = true
                 view.requestFocus()
+                handlerPrincipal.postDelayed({ oferecerAtualizacaoApk() }, ATRASO_OFERTA_APK_MS)
                 // O HTML terminou de carregar: a imagem de abertura sai (fade-out e depois GONE, para não bloquear o D-pad).
                 esconderSplash()
                 // Interface baixada: se em alguns segundos o JavaScript não avisar que iniciou, volta para a do APK.
@@ -761,6 +825,8 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         webView.onResume()
+        // Volta da tela de "Instalar apps desconhecidos" (ou do Início da TV): se há APK pronto, pergunta de novo.
+        handlerPrincipal.postDelayed({ oferecerAtualizacaoApk() }, ATRASO_OFERTA_APK_MS)
     }
 
     override fun onPause() {
@@ -780,6 +846,10 @@ class MainActivity : AppCompatActivity() {
         dialogoTeclado?.setOnDismissListener(null)
         dialogoTeclado?.dismiss()
         dialogoTeclado = null
+        AtualizacaoApk.aoFicarPronto = null
+        dialogoApk?.setOnDismissListener(null)
+        dialogoApk?.dismiss()
+        dialogoApk = null
         handlerPrincipal.removeCallbacks(removerSplashPorTempo)
         EstadoReproducao.reproduzindo = false
         servidor.stop()
@@ -1027,6 +1097,9 @@ class MainActivity : AppCompatActivity() {
 
         /** Tempo máximo da imagem de abertura (maior que a vigia da interface, que pode recarregar a empacotada). */
         const val TEMPO_MAXIMO_SPLASH_MS = 20_000L
+
+        /** Espera depois de a interface carregar (ou o app voltar à frente) antes de oferecer o APK novo. */
+        const val ATRASO_OFERTA_APK_MS = 4_000L
         const val DURACAO_FADE_SPLASH_MS = 500L
 
         // Status enviados à interface web em `window.sintoniaStatusVideo`.

@@ -39,6 +39,7 @@ class AtualizacaoInterfaceWorker(contexto: Context, parametros: WorkerParameters
 
     override fun doWork(): Result {
         val manual = inputData.getBoolean(ENTRADA_MANUAL, false)
+        verificarApk() // independe da interface: uma falha de um lado não impede o outro
         return try {
             val (estado, detalhe) = verificarEAtualizar()
             when {
@@ -54,6 +55,16 @@ class AtualizacaoInterfaceWorker(contexto: Context, parametros: WorkerParameters
                 runAttemptCount + 1 >= MAX_TENTATIVAS -> Result.failure() // a próxima janela de 24 h tenta de novo
                 else -> Result.retry()
             }
+        }
+    }
+
+    /** Procura um APK novo no GitHub Pages e o baixa; a tela oferece a instalação (ver [AtualizacaoApk]). */
+    private fun verificarApk() {
+        try {
+            val estado = AtualizacaoApk.verificarEBaixar(applicationContext)
+            Log.i(TAG, "Verificação do APK: $estado")
+        } catch (e: Exception) {
+            Log.w(TAG, "Não foi possível verificar o APK novo", e)
         }
     }
 

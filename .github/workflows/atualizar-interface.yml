@@ -1,18 +1,26 @@
-name: Atualizar interface (OTA)
+name: Atualizar interface e APK (OTA)
 
-# Publica no GitHub Pages os arquivos da interface web (android-app/app/src/main/assets/app/) e dois arquivos de controle:
-#   version.json   -> só o hash do commit; o app compara com a versão que já instalou
-#   arquivos.json  -> lista de arquivos com SHA-256, para o app baixar a interface e conferir cada arquivo
-# O app Android (AtualizacaoInterfaceWorker) consulta esse site a cada 24 h.
+# Publica no GitHub Pages tudo o que os aplicativos instalados consultam para se atualizar:
+#   interface web (android-app/app/src/main/assets/app/):
+#     version.json   -> só o hash do commit; o app compara com a versão que já instalou
+#     arquivos.json  -> lista de arquivos com SHA-256, para o app baixar a interface e conferir cada arquivo
+#   APK do aplicativo (código Kotlin, manifesto, ícones...):
+#     apk.json       -> versionCode, tamanho e SHA-256 do APK
+#     sintonia.apk   -> o APK compilado e assinado
+# O app Android (AtualizacaoInterfaceWorker / AtualizacaoApk) consulta esse site a cada 24 h e pelo botão dos Ajustes.
 #
-# Requisito único no GitHub: Settings > Pages > Source = "Deploy from a branch" > branch gh-pages / (root).
+# Requisitos únicos no GitHub:
+#   1. Settings > Pages > Source = "Deploy from a branch" > branch gh-pages / (root).
+#   2. Settings > Secrets and variables > Actions > segredo KEYSTORE_BASE64 = a chave de assinatura (debug.keystore) em base64.
+#      O APK novo só instala por cima do antigo se for assinado com a MESMA chave do que já está nas TVs.
+#      Sem o segredo, só a interface é publicada (o APK é pulado, sem erro).
 
 on:
   push:
     branches: [main]
-    # só publica quando a interface muda: mudanças só no código Kotlin não geram versão nova
+    # só publica quando algo do app muda (interface, Kotlin, manifesto, recursos, build)
     paths:
-      - 'android-app/app/src/main/assets/app/**'
+      - 'android-app/**'
       - '.github/workflows/atualizar-interface.yml'
   workflow_dispatch:
 
@@ -24,7 +32,78 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  apk:
+    name: Compilar e assinar o APK
+    runs-on: ubuntu-latest
+    outputs:
+      gerado: ${{ steps.compilar.outputs.gerado }}
+    steps:
+      - name: Baixar o código
+        uses: actions/checkout@v4
+
+      - name: Verificar a chave de assinatura
+        id: chave
+        env:
+          CHAVE: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$CHAVE" ]; then echo "tem=true" >> "$GITHUB_OUTPUT"; else echo "tem=false" >> "$GITHUB_OUTPUT"; echo "::warning::Segredo KEYSTORE_BASE64 ausente: o APK não será publicado (só a interface)."; fi
+
+      - name: Instalar o Java
+        if: steps.chave.outputs.tem == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Compilar o APK
+        id: compilar
+        if: steps.chave.outputs.tem == 'true'
+        env:
+          CHAVE: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          # a chave de debug padrão do Gradle é ~/.android/debug.keystore (alias androiddebugkey, senha android)
+          mkdir -p ~/.android
+          printf '%s' "$CHAVE" | base64 -d > ~/.android/debug.keystore
+          # versionCode = minutos desde 01/01/2026 (+1000): igual à regra do build.gradle.kts, sempre crescente
+          codigo=$(( 1000 + ($(date +%s) - 1767225600) / 60 ))
+          export APK_VERSION_CODE="$codigo"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          cd android-app
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --console=plain
+          cd ..
+          mkdir -p apk-site
+          cp android-app/app/build/outputs/apk/debug/*.apk apk-site/sintonia.apk
+          APK_CODIGO="$codigo" APK_COMMIT="$GITHUB_SHA" node <<'JS'
+          const fs = require('fs'), crypto = require('crypto');
+          const dados = fs.readFileSync('apk-site/sintonia.apk');
+          const info = {
+            versionCode: Number(process.env.APK_CODIGO),
+            versionName: '1.0.' + process.env.APK_CODIGO,
+            arquivo: 'sintonia.apk',
+            tamanho: dados.length,
+            sha256: crypto.createHash('sha256').update(dados).digest('hex'),
+            commit: process.env.APK_COMMIT
+          };
+          fs.writeFileSync('apk-site/apk.json', JSON.stringify(info, null, 1));
+          console.log('APK ' + info.versionName + ' (' + info.tamanho + ' bytes)');
+          JS
+          echo "gerado=true" >> "$GITHUB_OUTPUT"
+
+      - name: Guardar o APK para a publicação
+        if: steps.compilar.outputs.gerado == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-site
+          path: apk-site/
+          retention-days: 1
+
   publicar:
+    name: Publicar no GitHub Pages
+    needs: apk
+    # publica a interface mesmo se a compilação do APK falhar
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - name: Baixar o código
@@ -41,7 +120,7 @@ jobs:
           # sem isso o Pages (Jekyll) ignoraria pastas e arquivos iniciados por "_" ou ".".
           touch site/.nojekyll
 
-          # arquivos.json: caminho, tamanho e SHA-256 de cada arquivo da interface
+          # arquivos.json: caminho, tamanho e SHA-256 de cada arquivo da INTERFACE (o APK entra depois, fora da lista)
           node <<'JS'
           const fs = require('fs'), path = require('path'), crypto = require('crypto');
           const raiz = 'site', arquivos = [];
@@ -64,6 +143,20 @@ jobs:
 
           # version.json: apenas o hash do commit
           printf '{"versao":"%s"}\n' "$GITHUB_SHA" > site/version.json
+
+      - name: Baixar o APK compilado
+        if: needs.apk.outputs.gerado == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: apk-site
+          path: apk-site
+
+      - name: Juntar o APK ao site
+        if: needs.apk.outputs.gerado == 'true'
+        run: |
+          set -euo pipefail
+          cp apk-site/sintonia.apk apk-site/apk.json site/
+          cat site/apk.json
 
       - name: Publicar no GitHub Pages
         uses: peaceiris/actions-gh-pages@v4

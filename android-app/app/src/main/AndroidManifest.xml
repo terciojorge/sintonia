@@ -11,6 +11,9 @@
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
+    <!-- Atualização do próprio app: entrega o APK baixado ao instalador do sistema (a TV pede a confirmação) -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+
     <!-- 3. Declaração para Fire TV / Android TV (não exige tela de toque) -->
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
     <uses-feature android:name="android.software.leanback" android:required="true" />
@@ -50,6 +53,11 @@
         <!-- Recebe o alarme do AlarmManager e mostra a notificação (só o próprio app o aciona) -->
         <receiver
             android:name=".LembreteReceiver"
+            android:exported="false" />
+
+        <!-- Recebe do instalador do sistema o andamento da atualização do APK (só o próprio instalador o aciona) -->
+        <receiver
+            android:name=".ResultadoInstalacaoReceiver"
             android:exported="false" />
 
         <!-- Recria os alarmes depois que a TV reinicia ou que o app é atualizado -->
