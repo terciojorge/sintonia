@@ -14,6 +14,8 @@ name: Atualizar interface e APK (OTA)
 #   2. Settings > Secrets and variables > Actions > segredo KEYSTORE_BASE64 = a chave de assinatura (debug.keystore) em base64.
 #      O APK novo só instala por cima do antigo se for assinado com a MESMA chave do que já está nas TVs.
 #      Sem o segredo, só a interface é publicada (o APK é pulado, sem erro).
+#      No runner Ubuntu o Gradle pode ler $XDG_CONFIG_HOME/.android em vez de ~/.android; por isso a compilação
+#      fixa ANDROID_USER_HOME e só publica o APK se o certificado dele for o mesmo do keystore decodificado.
 
 on:
   push:
@@ -62,11 +64,15 @@ jobs:
         if: steps.chave.outputs.tem == 'true'
         env:
           CHAVE: ${{ secrets.KEYSTORE_BASE64 }}
+          # pasta de preferências do Android; tem prioridade sobre XDG_CONFIG_HOME no runner
+          ANDROID_USER_HOME: /home/runner/.android
         run: |
           set -euo pipefail
-          # a chave de debug padrão do Gradle é ~/.android/debug.keystore (alias androiddebugkey, senha android)
-          mkdir -p ~/.android
-          printf '%s' "$CHAVE" | base64 -d > ~/.android/debug.keystore
+          # o Gradle 9 lê o debug.keystore em ANDROID_USER_HOME (alias androiddebugkey, senha android)
+          mkdir -p "$ANDROID_USER_HOME"
+          printf '%s' "$CHAVE" | base64 -d > "$ANDROID_USER_HOME/debug.keystore"
+          # falha cedo se o segredo não for o keystore de debug esperado
+          keytool -list -keystore "$ANDROID_USER_HOME/debug.keystore" -storepass android -alias androiddebugkey > /dev/null
           # versionCode = minutos desde 01/01/2026 (+1000): igual à regra do build.gradle.kts, sempre crescente
           codigo=$(( 1000 + ($(date +%s) - 1767225600) / 60 ))
           export APK_VERSION_CODE="$codigo"
@@ -77,6 +83,21 @@ jobs:
           cd ..
           mkdir -p apk-site
           cp android-app/app/build/outputs/apk/debug/*.apk apk-site/sintonia.apk
+          # o APK precisa ter o mesmo certificado do keystore; senão o Gradle assinou com outra chave
+          impressao() { tr -d '[:space:]:' | tr 'A-F' 'a-f'; }
+          fp_keystore=$(keytool -list -v -keystore "$ANDROID_USER_HOME/debug.keystore" -storepass android -alias androiddebugkey | awk -F': ' '/SHA256:/{print $2; exit}' | impressao)
+          apksigner=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n1)
+          if [ -z "$apksigner" ]; then
+            echo "::error::apksigner não encontrado no Android SDK do runner."
+            exit 1
+          fi
+          fp_apk=$("$apksigner" verify --print-certs apk-site/sintonia.apk | awk -F': ' '/SHA-256 digest:/{print $2; exit}' | impressao)
+          echo "Certificado do keystore: $fp_keystore"
+          echo "Certificado do APK: $fp_apk"
+          if [ -z "$fp_keystore" ] || [ -z "$fp_apk" ] || [ "$fp_keystore" != "$fp_apk" ]; then
+            echo "::error::O APK não foi assinado com o debug.keystore do segredo KEYSTORE_BASE64."
+            exit 1
+          fi
           APK_CODIGO="$codigo" APK_COMMIT="$GITHUB_SHA" node <<'JS'
           const fs = require('fs'), crypto = require('crypto');
           const dados = fs.readFileSync('apk-site/sintonia.apk');
@@ -104,8 +125,8 @@ jobs:
   publicar:
     name: Publicar no GitHub Pages
     needs: apk
-    # publica a interface mesmo se a compilação do APK falhar
-    if: ${{ !cancelled() }}
+    # se a compilação ou a conferência do certificado falhar, não publica: o Pages apagaria o APK anterior
+    if: ${{ !cancelled() && needs.apk.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - name: Baixar o código
