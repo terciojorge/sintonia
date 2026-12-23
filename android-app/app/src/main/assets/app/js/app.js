@@ -1540,37 +1540,46 @@ function toGame(e, league) {
 function fromTvSite(j) {
   var state = j.situacao === 'live' ? 'in' : j.situacao === 'final' ? 'post' : 'pre', at = j.inicio * 1000;
   return { id: j.id, league: j.liga, state: state, at: at, status: state === 'post' ? 'Encerrado' : state === 'in' ? (j.tempo || 'Ao Vivo') : at ? hhmm(new Date(at)) : j.tempo,
-    home: j.casa, away: j.fora, hs: state === 'pre' ? '' : j.pc, as: state === 'pre' ? '' : j.pf, hl: '', al: '', channels: j.canais || [] };
+    home: j.casa, away: j.fora, hs: state === 'pre' ? '' : j.pc, as: state === 'pre' ? '' : j.pf, hl: j.ec || '', al: j.ef || '', channels: j.canais || [] };
 }
-/* Lê o HTML do Futebol na TV com DOMParser e devolve os jogos (placar, situação, horário e canais).
- * O DOMParser só monta a árvore: scripts e imagens da página não são executados nem carregados. */
+/* Lê a lista de jogos do Futebol na TV com DOMParser e devolve os jogos (placar, situação, horário, escudos e canais).
+ * O DOMParser só monta a árvore: scripts e imagens da página não são executados nem carregados.
+ * Devolve null quando o texto não é a lista do site (página de erro, bloqueio...), para diferenciar de "dia sem jogos". */
 function lerJogosDoSite(html) {
   var doc = new DOMParser().parseFromString(html, 'text/html'), jogos = [];
+  if (!doc.getElementById('fntv-match-list') && !doc.getElementById('fntv-empty-list')) return null;
   function txt(el) { return el ? el.textContent.replace(/\s+/g, ' ').trim() : ''; }
   Array.prototype.forEach.call(doc.querySelectorAll('article.match'), function (a) {
     var nomes = Array.prototype.map.call(a.querySelectorAll('.m-name'), txt);
     if (nomes.length !== 2) return;
-    var placar = Array.prototype.map.call(a.querySelectorAll('.m-score'), txt), canais = [];
-    Array.prototype.forEach.call(a.querySelectorAll('.m-channels b'), function (b) { var c = txt(b); if (c && canais.indexOf(c) < 0) canais.push(c); });
+    var placar = Array.prototype.map.call(a.querySelectorAll('.m-score'), txt), canais = [],
+      escudos = Array.prototype.map.call(a.querySelectorAll('.m-crest'), function (i) { return i.getAttribute('src') || ''; });
+    // "YOUTUBE (CAZÉ TV)": o nome entre parênteses diz quem transmite e também serve para achar o canal na lista
+    Array.prototype.forEach.call(a.querySelectorAll('.m-channels span'), function (s) {
+      var b = txt(s.querySelector('b')), dentro = txt(s.querySelector('small')).replace(/^\(|\)$/g, '').trim();
+      [b, dentro].forEach(function (c) { if (c && canais.indexOf(c) < 0) canais.push(c); });
+    });
     jogos.push({
       id: a.getAttribute('data-slot') || nomes.join('-'),
       liga: txt(a.querySelector('.m-head b')) || 'Outros jogos',
       situacao: a.getAttribute('data-status') || '',
       inicio: +a.getAttribute('data-ts') || 0,
-      tempo: txt(a.querySelector('.m-time strong')),
+      tempo: txt(a.querySelector('.m-time small')) || txt(a.querySelector('.m-time strong')),
       casa: nomes[0], fora: nomes[1], pc: placar[0] || '', pf: placar[1] || '',
+      ec: escudos[0] || '', ef: escudos[1] || '',
       canais: canais
     });
   });
   return jogos;
 }
-/* Jogos de hoje direto do site (o WebView do Android não aplica CORS a páginas locais). */
+/* Jogos de hoje direto do site. Desde dez/2026 a página inicial não traz mais os jogos: a lista vem de /partials/hoje
+ * (o endereço sem www redireciona para www). O WebView do Android não aplica CORS a páginas locais. */
 function tvSiteGames() {
-  return timeoutFetch('https://futebolnatv.com.br/', { cache: 'no-store' }, 20000)
+  return timeoutFetch('https://futebolnatv.com.br/partials/hoje', { cache: 'no-store' }, 20000)
     .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.text(); })
     .then(function (html) {
       var lista = lerJogosDoSite(html);
-      if (!lista.length) throw new Error('sem jogos');
+      if (!lista) throw new Error('resposta inesperada');
       return lista.map(fromTvSite);
     });
 }
@@ -4328,5 +4337,5 @@ if (configured) {
   }, function (e) { S.fresh = false; loadFailed(e); });
 }
 
-window.__atl = { S: S, P: P, go: go, showSec: showSec, loadAll: loadAll, groupChannels: groupChannels, regroupLive: regroupLive, buildQueue: buildQueue, markBad: markBad, isBad: isBad, chanKey: chanKey, countryOf: countryOf, openVersion: openVersion, nextAttempt: nextAttempt, isFav: isFav, toggleFav: toggleFav, parseAlt: parseAlt, listId: listId, discoverAlt: discoverAlt, discoverXtreamAlt: discoverXtreamAlt, m3uLinks: m3uLinks, xtreamHosts: xtreamHosts, retime: retime, toSrt: toSrt, shortGroup: shortGroup, reload: reload, genCover: genCover, catIsAdult: catIsAdult, useExtSubs: useExtSubs, syncMenu: syncMenu, subsMenu: subsMenu, gearMenu: gearMenu, searchOnlineSubs: searchOnlineSubs, autoSub: autoSub, linkSubMenu: linkSubMenu, subsOff: subsOff, selectEmbeddedSub: selectEmbeddedSub, marcarPonto: marcarPonto, corrigirDrift: corrigirDrift, decodificarLegenda: decodificarLegenda, pickChannel: pickChannel, askResume: askResume, fetchEps: fetchEps, epTitle: epTitle, parseM3U: parseM3U, parseLink: parseLink, quality: quality, channelBase: channelBase, parseSubs: parseSubs, cleanTitle: cleanTitle, play: play, showQR: showQR, receiveList: receiveList, mascaraChave: mascaraChave, groupVod: groupVod, regroupVod: regroupVod, groupKind: groupKind, vodBase: vodBase, sameShow: sameShow, pickMain: pickMain, chooseVersion: chooseVersion, noteWatched: noteWatched, aliasKeys: aliasKeys, posAny: posAny, posDelete: posDelete, posSetAll: posSetAll, playList: playList, epPlay: epPlay, toggleSeason: toggleSeason, genresOf: genresOf, relMatch: relMatch, pickVersion: pickVersion, openDetail: openDetail, histFor: histFor, histUniq: histUniq, updateHist: updateHist, finish: finish, itemsFor: itemsFor, searched: searched, shown: shown, refreshMains: refreshMains, closePlayer: closePlayer, video: function () { return video; } };
+window.__atl = { S: S, P: P, go: go, showSec: showSec, loadAll: loadAll, groupChannels: groupChannels, regroupLive: regroupLive, buildQueue: buildQueue, markBad: markBad, isBad: isBad, chanKey: chanKey, countryOf: countryOf, openVersion: openVersion, nextAttempt: nextAttempt, isFav: isFav, toggleFav: toggleFav, parseAlt: parseAlt, listId: listId, discoverAlt: discoverAlt, discoverXtreamAlt: discoverXtreamAlt, m3uLinks: m3uLinks, xtreamHosts: xtreamHosts, retime: retime, toSrt: toSrt, shortGroup: shortGroup, reload: reload, genCover: genCover, catIsAdult: catIsAdult, useExtSubs: useExtSubs, syncMenu: syncMenu, subsMenu: subsMenu, gearMenu: gearMenu, searchOnlineSubs: searchOnlineSubs, autoSub: autoSub, linkSubMenu: linkSubMenu, subsOff: subsOff, selectEmbeddedSub: selectEmbeddedSub, marcarPonto: marcarPonto, corrigirDrift: corrigirDrift, decodificarLegenda: decodificarLegenda, pickChannel: pickChannel, askResume: askResume, fetchEps: fetchEps, epTitle: epTitle, parseM3U: parseM3U, parseLink: parseLink, quality: quality, channelBase: channelBase, parseSubs: parseSubs, cleanTitle: cleanTitle, lerJogosDoSite: lerJogosDoSite, tvSiteGames: tvSiteGames, play: play, showQR: showQR, receiveList: receiveList, mascaraChave: mascaraChave, groupVod: groupVod, regroupVod: regroupVod, groupKind: groupKind, vodBase: vodBase, sameShow: sameShow, pickMain: pickMain, chooseVersion: chooseVersion, noteWatched: noteWatched, aliasKeys: aliasKeys, posAny: posAny, posDelete: posDelete, posSetAll: posSetAll, playList: playList, epPlay: epPlay, toggleSeason: toggleSeason, genresOf: genresOf, relMatch: relMatch, pickVersion: pickVersion, openDetail: openDetail, histFor: histFor, histUniq: histUniq, updateHist: updateHist, finish: finish, itemsFor: itemsFor, searched: searched, shown: shown, refreshMains: refreshMains, closePlayer: closePlayer, video: function () { return video; } };
 })();
