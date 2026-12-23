@@ -46,6 +46,9 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
+import androidx.media3.common.text.CueGroup
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
@@ -53,6 +56,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
 import fi.iki.elonen.NanoHTTPD
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 
@@ -168,6 +172,18 @@ class MainActivity : AppCompatActivity() {
 
         override fun onVideoSizeChanged(tamanho: VideoSize) {
             larguraVideoPx = tamanho.width
+        }
+
+        override fun onTracksChanged(tracks: Tracks) {
+            enviarLegendas(tracks)
+        }
+
+        override fun onCues(cueGroup: CueGroup) {
+            // Legendas de imagem (PGS, DVB, VobSub) não têm texto: essas o próprio PlayerView desenha.
+            val temImagem = cueGroup.cues.any { it.bitmap != null }
+            playerView.subtitleView?.visibility = if (temImagem) View.VISIBLE else View.INVISIBLE
+            // As de texto vão para a interface web, que as desenha no tamanho escolhido.
+            enviarTextoDeLegenda(cueGroup.cues.mapNotNull { it.text?.toString() }.joinToString("\n"))
         }
 
         override fun onPlayerError(erro: PlaybackException) {
@@ -347,6 +363,61 @@ class MainActivity : AppCompatActivity() {
 
         playerView.useController = false // a interface web desenha a própria barra de tempo
         playerView.player = exoPlayer
+        playerView.subtitleView?.visibility = View.INVISIBLE // a interface web desenha as legendas de texto
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Legendas embutidas
+    // ------------------------------------------------------------------------------------------
+
+    /** Informa à interface as faixas de legenda do conteúdo atual (id = "grupo:faixa"). */
+    private fun enviarLegendas(tracks: Tracks) {
+        if (!paginaCarregada) return
+        val lista = JSONArray()
+        tracks.groups.forEachIndexed { grupo, info ->
+            if (info.type != C.TRACK_TYPE_TEXT) return@forEachIndexed
+            for (faixa in 0 until info.length) {
+                if (!info.isTrackSupported(faixa)) continue
+                val formato = info.getTrackFormat(faixa)
+                val closedCaption = formato.sampleMimeType == MimeTypes.APPLICATION_CEA608 ||
+                    formato.sampleMimeType == MimeTypes.APPLICATION_CEA708
+                lista.put(
+                    JSONObject()
+                        .put("id", "$grupo:$faixa")
+                        .put("nome", formato.label ?: if (closedCaption) "Closed Caption" else "")
+                        .put("idioma", formato.language ?: "")
+                        .put("ativa", info.isTrackSelected(faixa))
+                )
+            }
+        }
+        webView.evaluateJavascript("if (window.sintoniaLegendas) window.sintoniaLegendas($lista);", null)
+    }
+
+    private fun enviarTextoDeLegenda(texto: String) {
+        if (!paginaCarregada) return
+        webView.evaluateJavascript(
+            "if (window.sintoniaTextoLegenda) window.sintoniaTextoLegenda(${literalJs(texto)});", null
+        )
+    }
+
+    /** Liga a faixa "grupo:faixa"; texto vazio desliga as legendas embutidas. */
+    private fun aplicarLegenda(id: String) {
+        val parametros = exoPlayer.trackSelectionParameters.buildUpon()
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+        if (id.isEmpty()) {
+            parametros.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+        } else {
+            val grupo = id.substringBefore(':').toIntOrNull()
+                ?.let { exoPlayer.currentTracks.groups.getOrNull(it) }
+            val faixa = id.substringAfter(':').toIntOrNull()
+            if (grupo == null || faixa == null || grupo.type != C.TRACK_TYPE_TEXT || faixa !in 0 until grupo.length) {
+                Log.w(TAG, "Faixa de legenda inexistente: $id")
+                return
+            }
+            parametros.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                .setOverrideForType(TrackSelectionOverride(grupo.mediaTrackGroup, faixa))
+        }
+        exoPlayer.trackSelectionParameters = parametros.build()
     }
 
     /** Inicia (ou troca) a reprodução. Deve ser chamado na thread principal. */
@@ -361,6 +432,11 @@ class MainActivity : AppCompatActivity() {
             if (REGEX_HLS.containsMatchIn(url)) setMimeType(MimeTypes.APPLICATION_M3U8)
         }.build()
 
+        // Cada conteúdo começa com a seleção padrão de legendas (a escolha anterior não vale para este).
+        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters.buildUpon()
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            .build()
         exoPlayer.setMediaItem(item)
         exoPlayer.prepare()
         exoPlayer.playWhenReady = true
@@ -586,7 +662,11 @@ class MainActivity : AppCompatActivity() {
 
     /** Sobe o servidor HTTP local que recebe a lista enviada pelo celular. Encerrado no [onDestroy]. */
     private fun iniciarServidor() {
-        servidor = ServidorSintonia(::entregarListaParaWeb)
+        servidor = ServidorSintonia(
+            ::entregarListaParaWeb,
+            { ChavesApi.estadoMascarado(applicationContext) },
+            ::entregarChavesParaWeb
+        )
         try {
             servidor.start(NanoHTTPD.SOCKET_READ_TIMEOUT, /* daemon = */ true)
             servidorAtivo = true
@@ -602,9 +682,22 @@ class MainActivity : AppCompatActivity() {
      *
      * @return `false` se a interface ainda não está pronta para receber.
      */
-    private fun entregarListaParaWeb(nome: String, url: String): Boolean {
+    private fun entregarListaParaWeb(nome: String, url: String, alt: String): Boolean {
         if (!paginaCarregada) return false
-        val script = "if (window.sintoniaReceberLista) window.sintoniaReceberLista(${literalJs(nome)}, ${literalJs(url)});"
+        val script = "if (window.sintoniaReceberLista) window.sintoniaReceberLista(${literalJs(nome)}, ${literalJs(url)}, ${literalJs(alt)});"
+        runOnUiThread { webView.evaluateJavascript(script, null) }
+        return true
+    }
+
+    /**
+     * Grava as chaves de API enviadas pelo celular e avisa a interface na hora
+     * (`window.sintoniaReceberChaves`), sem reiniciar o app. Chamado pela thread do servidor.
+     */
+    private fun entregarChavesParaWeb(chaves: Map<String, String>): Boolean {
+        if (!paginaCarregada) return false
+        val json = JSONObject(chaves as Map<*, *>).toString()
+        if (!ChavesApi.gravar(applicationContext, json)) return false
+        val script = "if (window.sintoniaReceberChaves) window.sintoniaReceberChaves(${literalJs(json)});"
         runOnUiThread { webView.evaluateJavascript(script, null) }
         return true
     }
@@ -992,6 +1085,20 @@ class MainActivity : AppCompatActivity() {
             servidor.encerrarPareamento()
         }
 
+        // ---- Chaves de API guardadas pelo Android ----
+
+        /** Chaves salvas, como JSON. A interface usa os valores para chamar os serviços. */
+        @JavascriptInterface
+        fun obterChavesApi(): String = ChavesApi.lerTodas(applicationContext)
+
+        /**
+         * Grava as chaves presentes no JSON (valor vazio apaga). Usado pela migração das chaves que
+         * já estavam salvas na interface e pelos botões de apagar dos Ajustes.
+         */
+        @JavascriptInterface
+        fun salvarChavesApi(json: String?): Boolean =
+            json != null && ChavesApi.gravar(applicationContext, json)
+
         // ---- Lembretes de jogos (notificações nativas) ----
 
         /**
@@ -1075,6 +1182,12 @@ class MainActivity : AppCompatActivity() {
         /** Largura do vídeo em pixels; `0` enquanto nenhuma imagem foi decodificada. */
         @JavascriptInterface
         fun obterLarguraVideo(): Int = larguraVideoPx
+
+        /** Liga uma faixa de legenda embutida ("grupo:faixa") ou desliga todas (texto vazio). */
+        @JavascriptInterface
+        fun selecionarLegenda(id: String?) {
+            runOnUiThread { aplicarLegenda(id.orEmpty()) }
+        }
 
         /**
          * Define a área da tela onde o vídeo é exibido, em frações (0 a 1) da tela.
