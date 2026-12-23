@@ -91,7 +91,8 @@ jobs:
             echo "::error::apksigner não encontrado no Android SDK do runner."
             exit 1
           fi
-          fp_apk=$("$apksigner" verify --print-certs apk-site/sintonia.apk | awk -F': ' '/SHA-256 digest:/{print $2; exit}' | impressao)
+          # o apksigner 37 escreve o digest com espaço antes dos dois-pontos; extrai só o hex
+          fp_apk=$("$apksigner" verify --print-certs apk-site/sintonia.apk | sed -n 's/.*SHA-256 digest:[[:space:]]*//p' | head -n1 | impressao)
           echo "Certificado do keystore: $fp_keystore"
           echo "Certificado do APK: $fp_apk"
           if [ -z "$fp_keystore" ] || [ -z "$fp_apk" ] || [ "$fp_keystore" != "$fp_apk" ]; then
