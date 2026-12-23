@@ -326,6 +326,30 @@ button { background: none; border: 0; }
 #toast { position: fixed; bottom: 60px; left: 50%; transform: translateX(-50%); z-index: 50; padding: 20px 36px; border-radius: 18px;
   background: rgba(44,44,46,.97); font-size: 28px; font-weight: 600; border: 1px solid #48484a; }
 
+/* ---- Perfis: botão redondo no topo do menu, seletor ("Quem está assistindo?") e editor ---- */
+.profbtn { gap: 6px; }
+.profbtn span { max-width: 104px; overflow: hidden; text-overflow: ellipsis; }
+.avatar { display: block; line-height: 0; border-radius: 50%; flex-shrink: 0; }
+.avatar svg { display: block; }
+.avatar.big { position: relative; width: 128px; height: 128px; }
+.avatar.plus { display: flex; align-items: center; justify-content: center; background: #26262c; color: #aeaeb2; font-size: 72px; font-weight: 300; font-style: normal; line-height: 1; }
+.profbox { width: 1000px; }
+.profbox label { display: block; font-size: 24px; color: #aeaeb2; margin-top: 10px; }
+.profgrid { display: flex; justify-content: center; gap: 28px; padding: 24px 0 18px; }
+.prof { width: 200px; padding: 18px 8px 14px; border-radius: 22px; display: flex; flex-direction: column; align-items: center; gap: 8px; background: #1f1f26; }
+.prof b { font-size: 28px; max-width: 184px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.prof small { font-size: 21px; color: #30d158; min-height: 26px; }
+.prof.cur { background: #0a2a4d; }
+.prof .edit { position: absolute; left: 50%; bottom: -6px; transform: translateX(-50%); font-style: normal; font-size: 19px; line-height: 1.2; font-weight: 800; padding: 3px 12px; border-radius: 10px; background: #fff; color: #000; }
+.prof b { margin-top: 8px; }
+.avatars { gap: 14px; }
+.avatarbtn { padding: 6px; border-radius: 50%; background: none; }
+.avatarbtn.on { box-shadow: 0 0 0 5px #0a84ff; }
+.btn.danger { background: #3a1d1f; color: #ff6961; }
+.btn.locked { opacity: .45; }
+.note.warn { color: #ffb340; font-weight: 600; }
+.profbox .note { min-height: 34px; }
+
 /* ---- Android (Fire TV): vídeo nativo do ExoPlayer atrás do WebView ----
  * A classe "android" é aplicada pelo app.js quando o SintoniaBridge existe.
  * O vídeo só aparece se a interface for transparente por cima dele. */

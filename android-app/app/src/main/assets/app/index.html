@@ -9,6 +9,8 @@
 <body>
 <div id="app">
   <nav id="sidebar" aria-label="Menu">
+    <!-- Botão redondo de perfis ("Quem está assistindo?"); o conteúdo (avatar e nome) é desenhado pelo app.js -->
+    <button class="f nav profbtn" id="profileBtn" aria-label="Quem está assistindo?" title="Quem está assistindo?"></button>
     <button class="f nav" data-view="home" aria-label="Início" title="Início"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg><span>Início</span></button>
     <button class="f nav" data-view="games" aria-label="Jogos do dia" title="Jogos do dia"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4h10v5a5 5 0 0 1-10 0zM7 6H4v2a3 3 0 0 0 3 3M17 6h3v2a3 3 0 0 1-3 3M12 14v4M8 21h8M9 21c0-2 1-3 3-3s3 1 3 3"/></svg><span>Jogos</span></button>
     <button class="f nav" data-view="live" aria-label="Ao vivo" title="Ao vivo"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="6" width="20" height="13" rx="2"/><path d="M8 2l4 4 4-4"/></svg><span>Ao Vivo</span></button>

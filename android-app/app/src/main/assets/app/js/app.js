@@ -5,8 +5,31 @@
 'use strict';
 
 /* ================= storage ================= */
-function load(k, d) { try { var v = localStorage.getItem('atl.' + k); return v ? JSON.parse(v) : d; } catch (e) { return d; } }
-function save(k, v) { try { localStorage.setItem('atl.' + k, JSON.stringify(v)); } catch (e) {} }
+/* PERFIS (até 4). Cada perfil tem os seus próprios Favoritos, Assistir Depois, histórico (com o progresso), times,
+ * lembretes, idioma do áudio e preferências de categorias (ordem e filtro). O resto é global: listas cadastradas,
+ * legenda, versões do canal, abertura marcada, senha do conteúdo adulto e as chaves de API.
+ *
+ * O perfil Principal (p1) continua usando os nomes de chave que já existiam ('atl.favs', 'atl.hist'...): quem já
+ * tinha dados não perde nada e não precisa de migração. Os outros perfis gravam em 'atl.p.<id>.<chave>'. */
+var PROFILE_MAIN = 'p1', PROFILE_MAX = 4;
+var PROFILE_KEYS = ['favs', 'later', 'pos', 'hist', 'teams', 'rem', 'sort', 'hideBr', 'listId', 'pcfg'];
+/* nome real da chave no armazenamento: só as chaves do perfil (e as cópias 'data.<lista>') recebem o prefixo */
+function scoped(k, pid) {
+  pid = pid || PROFILE;
+  if (pid === PROFILE_MAIN) return k;
+  return PROFILE_KEYS.indexOf(k) >= 0 || k.indexOf('data.') === 0 ? 'p.' + pid + '.' + k : k;
+}
+function rawGet(k) { try { var v = localStorage.getItem('atl.' + k); return v ? JSON.parse(v) : null; } catch (e) { return null; } }
+function rawSet(k, v) { try { localStorage.setItem('atl.' + k, JSON.stringify(v)); } catch (e) {} }
+var PROFILE = (function () { var v = rawGet('profileOn'); return typeof v === 'string' && /^p\d+$/.test(v) ? v : PROFILE_MAIN; })();
+function load(k, d) { var v = rawGet(scoped(k)); return v == null ? d : v; }
+function save(k, v) { rawSet(scoped(k), v); }
+/* a lista de perfis nunca fica vazia, e o perfil em uso sempre existe nela */
+var PROFILES = rawGet('profiles');
+if (!Array.isArray(PROFILES) || !PROFILES.length || !PROFILES.some(function (p) { return p.id === PROFILE_MAIN; })) {
+  PROFILES = [{ id: PROFILE_MAIN, name: 'Principal', avatar: 0, listId: null }]; rawSet('profiles', PROFILES);
+}
+if (!PROFILES.some(function (p) { return p.id === PROFILE; })) { PROFILE = PROFILE_MAIN; rawSet('profileOn', PROFILE); }
 var saveT = {};
 function saveSoon(k) { clearTimeout(saveT[k]); saveT[k] = setTimeout(function () { save(k, S[k]); }, 2000); }
 
@@ -64,6 +87,9 @@ withNotesDb(function (db) {
 });
 // English became the preferred audio after this setting was already saved on the TVs
 if (load('audioV', 0) < 1) { S.cfg.prefAudio = 'en'; save('cfg', S.cfg); save('audioV', 1); }
+/* o idioma do áudio é do perfil; o perfil Principal que ainda não tem 'pcfg' segue usando o valor que já estava em cfg */
+function applyProfileCfg() { var p = load('pcfg', null); if (p && p.prefAudio != null) S.cfg.prefAudio = p.prefAudio; }
+applyProfileCfg();
 // js/local-config.js é opcional e nunca vai para o repositório nem para o GitHub Pages (a workflow o remove): se existir
 // no aparelho, preenche as chaves que ainda faltam; daí em diante cada TV mantém as suas nos Ajustes
 var seeded = false;
@@ -339,21 +365,39 @@ function groupAdult(view, cat) {
 }
 
 /* the ids in favorites, history and marks only mean something inside one list:
- * each list keeps its own, so changing provider never opens the wrong title and coming back restores them */
-var LIST_DATA = ['favs', 'later', 'pos', 'hist', 'intro', 'brs', 'trk'], EMPTY = { favs: [], later: [], pos: {}, hist: [], intro: {}, brs: {}, trk: {} };
+ * each list keeps its own, so changing provider never opens the wrong title and coming back restores them.
+ * Com perfis são dois conjuntos: o do PERFIL (favoritos, assistir depois, histórico e progresso: 'data.<lista>', um por
+ * perfil) e o COMPARTILHADO (abertura marcada, versões escolhidas e títulos brasileiros: 'shared.<lista>', de todos). */
+var PROFILE_LIST_DATA = ['favs', 'later', 'pos', 'hist'], SHARED_LIST_DATA = ['intro', 'brs', 'trk'];
+var EMPTY = { favs: [], later: [], pos: {}, hist: [], intro: {}, brs: {}, trk: {} };
+function emptyOf(k) { return JSON.parse(JSON.stringify(EMPTY[k])); }
 function listId() { var c = S.cfg; return c.type === 'xtream' ? 'x:' + norm(c.server) + ':' + c.user : 'm:' + norm(c.m3u); }
 function switchListData() {
-  var id = listId(), was = load('listId', null);
+  var id = listId(), was = load('listId', null), legado = rawGet('listId'); // 'legado' = lista do Principal antes de qualquer troca
   // ids used to be just the user: the list in use keeps its data under the new id
   if (was && was === 'x:' + S.cfg.user) { was = id; save('listId', id); }
   if (was && was !== id) {
-    var old = {}; LIST_DATA.forEach(function (k) { old[k] = S[k]; });
+    var old = {}; PROFILE_LIST_DATA.forEach(function (k) { old[k] = S[k]; });
     save('data.' + was, old);
     var next = load('data.' + id, load('data.x:' + S.cfg.user, {}));
-    LIST_DATA.forEach(function (k) { S[k] = next[k] || JSON.parse(JSON.stringify(EMPTY[k])); save(k, S[k]); });
+    PROFILE_LIST_DATA.forEach(function (k) { S[k] = next[k] || emptyOf(k); save(k, S[k]); });
     S.cat = {}; S.spot = {};
   }
   save('listId', id);
+  switchSharedData(id, legado);
+}
+/* Os dados compartilhados seguem a lista carregada, seja qual for o perfil. Antes dos perfis eles viviam dentro de
+ * 'data.<lista>' do perfil Principal: se 'shared.<lista>' ainda não existe, é de lá que saem. */
+function switchSharedData(id, legado) {
+  var was = rawGet('sharedListId') || legado; // sem 'sharedListId' (versão sem perfis), vale a última lista do Principal
+  if (was && was === 'x:' + S.cfg.user) was = id;
+  if (was && was !== id) {
+    var old = {}; SHARED_LIST_DATA.forEach(function (k) { old[k] = S[k]; });
+    rawSet('shared.' + was, old);
+    var next = rawGet('shared.' + id) || rawGet('data.' + id) || rawGet('data.x:' + S.cfg.user) || {};
+    SHARED_LIST_DATA.forEach(function (k) { S[k] = next[k] || emptyOf(k); rawSet(k, S[k]); });
+  }
+  rawSet('sharedListId', id);
 }
 
 function loadAll() {
@@ -1066,6 +1110,7 @@ function syncMenu(at) {
 }
 function closePick() {
   var p = $('#pick'), id = String(p._game); p.classList.add('hidden'); p.innerHTML = '';
+  p._profiles = false; p._back = null; p._draft = null; // o seletor de perfis não deixa estado para o próximo uso do #pick
   if (p._game == null) { if (lastFocus && document.body.contains(lastFocus)) lastFocus.focus(); return; }
   var b = $$('.game').filter(function (x) { return x.getAttribute('data-game') === id; })[0];
   if (b) { lastFocus = b; b.focus({ preventScroll: true }); } else focusContent();
@@ -1115,11 +1160,13 @@ function remOn(id) { var r = remFor(id); return !!r && !r.off; }
 function scheduleRem(r) {
   var quando = r.at - S.cfg.remMin * 6e4 + 30000, quer = !r.off && !r.done && quando > Date.now();
   if (!NATIVO) return;
-  var id = String(r.id);
+  var id = remNativeId(r); // único entre perfis; o do Principal segue igual ao que sempre foi
   if (!quer) { if (r.sched) { window.SintoniaBridge.cancelarLembrete(id); r.sched = 0; } return; }
   if (r.sched === quando) return; // já agendado para este horário
   r.sched = quando;
-  window.SintoniaBridge.agendarLembrete(id, r.home + ' x ' + r.away + ' às ' + hhmm(new Date(r.at)), quando);
+  // com mais de um perfil, a notificação diz de quem é o lembrete
+  var dono = PROFILES.length > 1 && curProfile() ? curProfile().name + ': ' : '';
+  window.SintoniaBridge.agendarLembrete(id, dono + r.home + ' x ' + r.away + ' às ' + hhmm(new Date(r.at)), quando);
 }
 function saveRem() { S.rem.forEach(scheduleRem); save('rem', S.rem); }
 function addRem(g, auto) {
@@ -1265,7 +1312,7 @@ function setPanel(sec) {
   if (sec === 'library') return '<h2 class="settitle">Filmes e Séries</h2>' +
     row('Classificação', '<button class="f btn dropbtn" id="rateSrc"><span>' + esc(rateLabel()) + '</span><i></i></button>') +
     row('Próximo Episódio', seg('nextMode', NEXT_MODES)) +
-    '<p class="note">Vale Só para Séries. Episódios Curtos Só Avançam no Final Real, para Não Serem Cortados.</p>' +
+    '<p class="note">Vale Só para Séries. Episódios de Até 10 Min Só Avançam no Final Real, para Não Serem Cortados.</p>' +
     row('Histórico', '<button class="f btn" id="clearSeen">Limpar Assistidos</button>');
   if (sec === 'keys') return '<h2 class="settitle">Chaves de API</h2>' +
     '<p class="note">Cada Chave Fica Salva Só na TV. TMDB e OMDb Trazem Capas e Notas; Wyzie e OpenSubtitles Buscam Legendas. Deixe um Campo Vazio e Salve para Apagar a Chave.</p>' +
@@ -1433,7 +1480,7 @@ function go(view) {
   $('#app').classList.toggle('norail', view !== 'home');
   $('#app').classList.toggle('tvview', view === 'live');
   $$('.nav').forEach(function (b) { b.classList.toggle('active', b.getAttribute('data-view') === view); });
-  $('#viewTitle').textContent = view === 'home' ? greeting() : TITLES[view];
+  $('#viewTitle').textContent = view === 'home' ? homeTitle() : TITLES[view];
   if (view === 'games') { renderGames(); status(''); return; }
   if (view !== 'settings' && !S.loaded) {
     $('#content').innerHTML = S.loadError ? '<div class="empty">Não Consegui Carregar Sua Lista: ' + esc(S.loadError) + '<br>Ela Continua Salva.</div><button class="f btn primary" id="reload">Tentar de Novo</button>'
@@ -1985,19 +2032,23 @@ function loadEPG(item) {
 /* Modo escolhido nos Ajustes (S.cfg.nextMode):
  *   off = não avança sozinho · ask = pergunta antes de avançar · 10 / 30 / 60 = avança nos últimos N segundos */
 var NEXT_MODES = [['off', 'Desativado'], ['ask', 'Perguntar'], ['10', 'Últimos 10 s'], ['30', 'Últimos 30 s'], ['60', 'Último 1 min']];
-var NEXT_MIN_DUR = 180;   // episódio com menos de 3 min nunca é antecipado
-var NEXT_DUR_FACTOR = 6;  // a janela final nunca passa de 1/6 do episódio (60 s só em episódios com 6 min ou mais)
-var NEXT_ASK_TAIL = 30;   // no modo "Perguntar" a pergunta aparece nos últimos 30 s
-var NEXT_COUNT_MAX = 10;  // contagem regressiva do cartão (nos modos de segundos), em s
+var NEXT_SHORT_DUR = 600; // episódio de até 10 min é "curto": não recebe o corte antecipado das séries longas
+var NEXT_SHORT_TAIL = 10; // num episódio curto o cartão só aparece nos últimos 10 s (e a contagem vai até o fim real)
+var NEXT_SHORT_MIN = 30;  // abaixo de 30 s não há cartão: o episódio toca inteiro e avança no fim
+var NEXT_ASK_TAIL = 30;   // no modo "Perguntar" (episódio longo) a pergunta aparece nos últimos 30 s
+var NEXT_COUNT_MAX = 10;  // contagem regressiva do cartão em episódio longo (nos modos de segundos), em s
 function nextMode() { var m = String(S.cfg.nextMode); return NEXT_MODES.some(function (o) { return o[0] === m; }) ? m : '30'; }
 /* Janela final (em segundos) em que o cartão do próximo episódio aparece, ou 0 = só no fim real do episódio.
- * REGRA PARA EPISÓDIOS CURTOS: o gatilho antecipado só vale se a duração for >= max(3 min, 6 × N).
- * Ex.: N=10 e N=30 pedem 3 min; N=60 pede 6 min. Abaixo disso nada é antecipado: o episódio toca até o final
- * e só então avança (ou pergunta). Assim um episódio de 5 min nunca perde o final por causa do atalho. */
+ * REGRA POR DURAÇÃO (d, em segundos):
+ *   d > 10 min  -> janela escolhida (10 / 30 / 60 s; "Perguntar" = 30 s); o cartão avança com a contagem de NEXT_COUNT_MAX.
+ *   d <= 10 min -> episódio curto: sem corte antecipado. Janela fixa de 10 s (a pergunta, no modo "Perguntar"),
+ *                  e o avanço automático só acontece no fim real. Com d < 30 s nem o cartão aparece.
+ *   modo "Desativado" -> nunca há janela, em nenhuma duração. */
+function isShortEp(d) { return d <= NEXT_SHORT_DUR; }
 function nextWindow(d) {
   var m = nextMode(); if (m === 'off') return 0;
-  var n = m === 'ask' ? NEXT_ASK_TAIL : +m;
-  return d >= Math.max(NEXT_MIN_DUR, n * NEXT_DUR_FACTOR) ? n : 0;
+  if (isShortEp(d)) return d >= NEXT_SHORT_MIN ? NEXT_SHORT_TAIL : 0;
+  return m === 'ask' ? NEXT_ASK_TAIL : +m;
 }
 function nextEp() { return P.ep && P.list && P.list[P.index + 1] || null; }
 function hideCard() { $('#nextCard').classList.add('hidden'); P.cardAt = null; }
@@ -2021,8 +2072,9 @@ function tickNext(t, d) {
   showNextCard(n, t);
   if (nextMode() === 'ask') return; // pergunta: só OK avança; sem OK o episódio toca até o fim
   if (P.nextHold) return; // the viewer touched the remote: only OK or the episode's end moves on
-  var left = Math.ceil(Math.min(NEXT_COUNT_MAX, Math.ceil(w / 2)) - (t - P.cardAt));
-  if (left <= 0) { goNext(); return; }
+  // episódio longo: conta metade da janela (máx. 10 s) e avança; curto: a contagem vai até o fim real (quem avança é o 'ended')
+  var left = Math.ceil((isShortEp(d) ? w : Math.min(NEXT_COUNT_MAX, Math.ceil(w / 2))) - (t - P.cardAt));
+  if (left <= 0) { if (!isShortEp(d)) goNext(); return; }
   setText('#nextCount', 'Próximo Episódio em ' + left + ' s');
 }
 /* Voltar no cartão: continua assistindo (e o episódio não avança sozinho); se o vídeo já terminou, fecha o player. */
@@ -2667,7 +2719,7 @@ function onBack() {
     if (P.tv) leaveFull(); else closePlayer();
     return;
   }
-  if (pickOpen()) { closePick(); return; }
+  if (pickOpen()) { var pv = $('#pick')._back; if (pv) pv(); else closePick(); return; } // perfis: do editor volta ao seletor
   if (!$('#remote').classList.contains('hidden')) { closeRemote(); return; }
   if (!$('#detail').classList.contains('hidden')) { closeDetail(); return; }
   if (S.draft) { closeDraft(); return; }
@@ -2782,6 +2834,7 @@ document.addEventListener('click', function (e) {
   var box = e.target.closest && e.target.closest('input.inp');
   if (box) { if (box.readOnly) editInput(box); return; }
   var t = e.target.closest ? e.target.closest('button') : null; if (!t) return;
+  if (profileClick(t)) return; // botão redondo de perfis (menu) e tudo do seletor/editor de perfis
   if (t.id === 'refreshBtn') { refreshApp(); return; }
   if (t.id === 'skipIntro') { skipIntro(); return; }
   if (t.id === 'remGo') { watchRem(); return; }
@@ -2819,7 +2872,9 @@ document.addEventListener('click', function (e) {
   if (t.hasAttribute('data-seg')) {
     S.cfg[t.getAttribute('data-seg')] = t.getAttribute('data-val');
     $$('[data-seg="' + t.getAttribute('data-seg') + '"]').forEach(function (b) { b.classList.toggle('on', b === t); });
-    save('cfg', S.cfg); return;
+    save('cfg', S.cfg);
+    if (t.getAttribute('data-seg') === 'prefAudio') save('pcfg', { prefAudio: S.cfg.prefAudio }); // o idioma do áudio é do perfil
+    return;
   }
   if (t.id === 'saveKeys') { saveKeys(); return; }
   // 'checkUpdate' não é tratado aqui: o botão chama window.dispararAtualizacao direto pelo onclick (evita disparar duas vezes)
@@ -2864,10 +2919,181 @@ document.addEventListener('keyboardStateChange', function (e) {
 // mouse / Magic Remote pointer
 document.addEventListener('mouseover', function (e) { var t = e.target.closest && e.target.closest('.f'); if (t && t !== document.activeElement && scope().contains(t)) t.focus({ preventScroll: true }); });
 
+/* ================= Perfis ================= */
+/* 6 constelações: estrelas em uma grade 100x100 e as linhas que as ligam (pares de índices das estrelas) */
+var AVATARS = [
+  { nome: 'Cruzeiro do Sul', cor: '#1d4ed8', st: [[50, 16], [50, 84], [26, 42], [74, 50], [38, 66]], ln: [[0, 1], [2, 3]] },
+  { nome: 'Órion', cor: '#6d28d9', st: [[28, 18], [72, 22], [38, 46], [50, 48], [62, 50], [30, 84], [70, 82]], ln: [[0, 1], [0, 2], [1, 4], [2, 3], [3, 4], [2, 5], [4, 6]] },
+  { nome: 'Ursa Maior', cor: '#0f766e', st: [[10, 34], [28, 40], [44, 48], [58, 56], [64, 78], [88, 72], [86, 50]], ln: [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 6], [6, 3]] },
+  { nome: 'Cassiopeia', cor: '#b45309', st: [[10, 62], [30, 30], [50, 58], [70, 26], [90, 50]], ln: [[0, 1], [1, 2], [2, 3], [3, 4]] },
+  { nome: 'Escorpião', cor: '#9d174d', st: [[22, 18], [30, 32], [36, 46], [44, 60], [58, 68], [72, 64], [82, 52], [84, 38]], ln: [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 6], [6, 7]] },
+  { nome: 'Cisne', cor: '#334155', st: [[50, 12], [50, 42], [50, 88], [20, 32], [80, 32]], ln: [[0, 1], [1, 2], [3, 1], [1, 4]] }
+];
+/* o estilo inline vence as regras '.nav svg' do menu, que desenhariam o avatar só com contorno */
+function avatarSvg(i, px) {
+  var a = AVATARS[i] || AVATARS[0];
+  return '<svg viewBox="0 0 100 100" style="width:' + px + 'px;height:' + px + 'px;fill:none;stroke:none" aria-hidden="true"><circle cx="50" cy="50" r="50" fill="' + a.cor + '"/>' +
+    '<g stroke="#fff" stroke-opacity=".6" stroke-width="1.8" stroke-linecap="round">' + a.ln.map(function (l) { return '<line x1="' + a.st[l[0]][0] + '" y1="' + a.st[l[0]][1] + '" x2="' + a.st[l[1]][0] + '" y2="' + a.st[l[1]][1] + '"/>'; }).join('') + '</g>' +
+    '<g fill="#fff">' + a.st.map(function (s) { return '<circle cx="' + s[0] + '" cy="' + s[1] + '" r="3.4"/>'; }).join('') + '</g></svg>';
+}
+function profileById(id) { return PROFILES.filter(function (p) { return p.id === id; })[0] || null; }
+function curProfile() { return profileById(PROFILE); }
+function paintProfileBtn() {
+  var b = $('#profileBtn'), p = curProfile(); if (!b || !p) return;
+  b.innerHTML = '<i class="avatar">' + avatarSvg(p.avatar, 54) + '</i><span>' + esc(p.name) + '</span>';
+  b.setAttribute('aria-label', 'Quem está assistindo? Perfil atual: ' + p.name);
+}
+/* com mais de um perfil, o título de Início diz para quem é */
+function homeTitle() { return greeting() + (PROFILES.length > 1 && curProfile() ? ', ' + curProfile().name : ''); }
+/* O id do lembrete no Android (AlarmManager) precisa ser único entre perfis: o Principal segue com o id puro
+ * (alarmes já agendados continuam valendo) e os outros ganham o prefixo 'p2|'. */
+function remNativeId(r, pid) { pid = pid || PROFILE; return pid === PROFILE_MAIN ? String(r.id) : pid + '|' + r.id; }
+
+/* Troca de perfil sem recarregar o app: guarda o que é do perfil que sai, lê o do que entra e, se o novo perfil tem uma
+ * lista padrão diferente da carregada, ativa essa lista. `semLista` ignora a lista padrão (usado pelo lembrete). */
+function loadProfileState() {
+  S.favs = load('favs', []); S.later = load('later', []); S.pos = load('pos', {}); S.hist = load('hist', []);
+  S.teams = load('teams', []); S.rem = load('rem', []); S.sort = load('sort', 'year'); S.hideBr = load('hideBr', false);
+  applyProfileCfg();
+  S.cat = {}; S.spot = {};
+}
+function switchProfile(pid, semLista) {
+  var p = profileById(pid); if (!p || pid === PROFILE) return false;
+  if (playerOpen()) closePlayer(); // salva o progresso no perfil que está saindo
+  save('pcfg', { prefAudio: S.cfg.prefAudio });
+  PROFILE = pid; rawSet('profileOn', pid);
+  loadProfileState();
+  paintProfileBtn(); saveRem(); // saveRem agenda no Android os lembretes do perfil que entrou
+  var alvo = !semLista && p.listId && p.listId !== S.listOn && S.lists.some(function (l) { return l.id === p.listId; }) ? p.listId : null;
+  if (alvo) { activateList(alvo); return true; }
+  if (S.loaded) switchListData(); // favoritos e histórico deste perfil que pertencem à lista carregada
+  go('home'); focusNav();
+  return true;
+}
+function nextProfileId() { for (var n = 2; n <= 9; n++) if (!profileById('p' + n)) return 'p' + n; return null; }
+function saveProfiles() { rawSet('profiles', PROFILES); }
+/* apaga TUDO do perfil: favoritos, assistir depois, histórico, progresso, times, lembretes, cópias por lista... */
+function wipeProfileData(pid) {
+  var pre = 'atl.p.' + pid + '.', apagar = [];
+  try { for (var i = 0; i < localStorage.length; i++) { var k = localStorage.key(i); if (k && k.indexOf(pre) === 0) apagar.push(k); } } catch (e) {}
+  apagar.forEach(function (k) { try { localStorage.removeItem(k); } catch (e) {} });
+}
+function deleteProfile(pid) {
+  if (pid === PROFILE_MAIN || pid === PROFILE) return false; // as duas regras também valem aqui, não só na tela
+  if (NATIVO) (rawGet(scoped('rem', pid)) || []).forEach(function (r) { try { window.SintoniaBridge.cancelarLembrete(remNativeId(r, pid)); } catch (e) {} });
+  wipeProfileData(pid);
+  PROFILES = PROFILES.filter(function (p) { return p.id !== pid; }); saveProfiles();
+  return true;
+}
+/* por que este perfil não pode ser excluído agora ('' = pode) */
+function deleteBlock(pid) {
+  if (pid === PROFILE_MAIN) return 'O Perfil Principal Não Pode Ser Excluído.';
+  if (pid === PROFILE) return 'Este Perfil Está em Uso. Troque para Outro Perfil e Depois Exclua Este.';
+  return '';
+}
+
+/* ---- telas: o seletor e o editor usam o overlay #pick (mesma navegação por D-pad e mesmo Voltar) ---- */
+function profilesOpen() { return pickOpen() && !!$('#pick')._profiles; }
+function openProfiles(manage) {
+  var p = $('#pick'); lastFocus = document.activeElement;
+  p._game = null; p._ask = null; p._choose = null; p._profiles = true; p._back = profilesBack; p._manage = !!manage; p._draft = null; p._delAsk = false;
+  p.classList.remove('hidden'); paintProfiles(PROFILE); // visível antes de pintar, senão o foco não entra
+}
+function paintProfiles(focusId, focusSel) {
+  var p = $('#pick'), manage = p._manage;
+  p._draft = null;
+  p.innerHTML = '<div class="pickbox profbox"><h2>' + (manage ? 'Gerenciar Perfis' : 'Quem Está Assistindo?') + '</h2><div class="profgrid">' +
+    PROFILES.map(function (x) {
+      return '<button class="f prof' + (x.id === PROFILE ? ' cur' : '') + '" data-prof="' + x.id + '"><i class="avatar big">' + avatarSvg(x.avatar, 128) + (manage ? '<em class="edit">Editar</em>' : '') + '</i><b>' + esc(x.name) + '</b><small>' + (x.id === PROFILE ? 'Em Uso' : '&nbsp;') + '</small></button>';
+    }).join('') +
+    (PROFILES.length < PROFILE_MAX ? '<button class="f prof add" id="profNew"><i class="avatar big plus">+</i><b>Adicionar</b><small>&nbsp;</small></button>' : '') +
+    '</div><div class="row"><button class="f btn" id="profManage">' + (manage ? 'Concluir' : 'Gerenciar Perfis') + '</button></div>' +
+    '<p class="nexthint">' + (manage ? 'OK: Editar o Perfil · Voltar: Concluir' : 'OK: Entrar no Perfil · Voltar: Fechar') + '</p></div>';
+  var f = (focusSel && $(focusSel, p)) || (focusId && $('[data-prof="' + focusId + '"]', p)) || $('.prof', p); if (f) f.focus();
+}
+function profilesBack() {
+  var p = $('#pick');
+  if (p._draft) { var id = p._draft.id; p._delAsk = false; paintProfiles(id || PROFILE); return; } // editor -> seletor
+  if (p._manage) { p._manage = false; paintProfiles(PROFILE); return; }
+  closePick();
+}
+function openProfileEditor(pid) {
+  var p = $('#pick'), x = pid ? profileById(pid) : null;
+  var lista = x && x.listId && S.lists.some(function (l) { return l.id === x.listId; }) ? x.listId : null;
+  p._delAsk = false; // o modo (selecionar/gerenciar) não muda: ao salvar ou cancelar volta-se para onde se estava
+  p._draft = x ? { id: x.id, name: x.name, avatar: x.avatar, listId: lista } : { id: null, name: 'Perfil ' + (PROFILES.length + 1), avatar: PROFILES.length % AVATARS.length, listId: null };
+  paintProfileEditor();
+}
+function paintProfileEditor(focusSel) {
+  var p = $('#pick'), d = p._draft, bloqueio = d.id ? deleteBlock(d.id) : '';
+  p.innerHTML = '<div class="pickbox profbox"><h2>' + (d.id ? 'Editar Perfil' : 'Novo Perfil') + '</h2>' +
+    '<label>Nome do Perfil</label><input class="f inp" readonly id="pf_name" maxlength="14" value="' + esc(d.name) + '" style="width:100%">' +
+    '<label>Imagem</label><div class="row avatars">' + AVATARS.map(function (a, i) {
+      return '<button class="f avatarbtn' + (d.avatar === i ? ' on' : '') + '" data-avatar="' + i + '" aria-label="' + esc(a.nome) + '"><i class="avatar">' + avatarSvg(i, 84) + '</i></button>';
+    }).join('') + '</div>' +
+    '<label>Lista Padrão deste Perfil</label><div class="row seg"><button class="f btn' + (d.listId ? '' : ' on') + '" data-plist="">Última Usada</button>' +
+    S.lists.map(function (l) { return '<button class="f btn' + (d.listId === l.id ? ' on' : '') + '" data-plist="' + esc(l.id) + '">' + esc(l.name) + '</button>'; }).join('') + '</div>' +
+    '<div class="row"><button class="f btn primary" id="pfSave">Salvar</button>' +
+    (d.id ? '<button class="f btn danger' + (bloqueio ? ' locked' : '') + '" id="pfDel"' + (bloqueio ? ' aria-disabled="true"' : '') + '>' + (p._delAsk ? 'Confirmar Exclusão' : 'Excluir Perfil') + '</button>' : '') +
+    '<button class="f btn" id="pfCancel">Cancelar</button></div>' +
+    '<p class="note' + (bloqueio ? ' warn' : '') + '" id="pfNote">' + esc(p._delAsk ? 'Apaga os Favoritos e o Histórico de ' + d.name + '. Não Dá para Desfazer.' : bloqueio) + '</p></div>';
+  var f = focusSel && $(focusSel, p); if (!f) f = $('#pf_name', p); if (f) f.focus();
+}
+function profileNote(msg, aviso) { var n = $('#pfNote'); if (n) { n.textContent = msg; n.classList.toggle('warn', !!aviso); } }
+function saveProfileDraft() {
+  var p = $('#pick'), d = p._draft, inp = $('#pf_name', p), nome = (inp ? inp.value : d.name).replace(/\s+/g, ' ').trim().slice(0, 14);
+  if (!nome) { toast('Dê um Nome ao Perfil'); profileNote('Dê um Nome ao Perfil.', true); if (inp) inp.focus(); return; }
+  if (PROFILES.some(function (x) { return x.id !== d.id && norm(x.name) === norm(nome); })) { toast('Já Existe um Perfil com Esse Nome'); profileNote('Já Existe um Perfil com Esse Nome.', true); if (inp) inp.focus(); return; }
+  var alvo = d.id ? profileById(d.id) : null;
+  if (alvo) { alvo.name = nome; alvo.avatar = d.avatar; alvo.listId = d.listId; }
+  else {
+    if (PROFILES.length >= PROFILE_MAX) { toast('No Máximo ' + PROFILE_MAX + ' Perfis'); return; }
+    var id = nextProfileId(); if (!id) return;
+    alvo = { id: id, name: nome, avatar: d.avatar, listId: d.listId };
+    PROFILES.push(alvo);
+    rawSet(scoped('pcfg', id), { prefAudio: S.cfg.prefAudio }); // o idioma do áudio começa igual ao de quem criou, e daí em diante é só deste perfil
+  }
+  saveProfiles(); paintProfileBtn();
+  if (S.view === 'home') $('#viewTitle').textContent = homeTitle();
+  toast(d.id ? 'Perfil Salvo' : 'Perfil Criado');
+  paintProfiles(alvo.id);
+}
+function askDeleteProfile() {
+  var p = $('#pick'), d = p._draft, bloqueio = deleteBlock(d.id);
+  if (bloqueio) { toast(bloqueio, 4500); profileNote(bloqueio, true); return; } // o botão trancado explica em vez de não fazer nada
+  if (!p._delAsk) { p._delAsk = true; paintProfileEditor('#pfDel'); return; }
+  var nome = d.name; p._delAsk = false;
+  if (deleteProfile(d.id)) { toast('Perfil Excluído: ' + nome); paintProfiles(PROFILE); }
+}
+/* cliques do seletor e do editor; devolve true se o botão era daqui */
+function profileClick(t) {
+  var p = $('#pick');
+  if (t.id === 'profileBtn') { openProfiles(false); return true; }
+  if (!profilesOpen()) return false;
+  if (t.hasAttribute('data-prof')) {
+    var pid = t.getAttribute('data-prof');
+    if (p._manage) { openProfileEditor(pid); return true; }
+    if (pid === PROFILE) { closePick(); return true; }
+    closePick(); if (switchProfile(pid)) toast('Perfil: ' + curProfile().name);
+    return true;
+  }
+  if (t.id === 'profNew') { openProfileEditor(null); return true; }
+  if (t.id === 'profManage') { p._manage = !p._manage; paintProfiles(PROFILE, '#profManage'); return true; }
+  if (t.hasAttribute('data-avatar')) { p._draft.avatar = +t.getAttribute('data-avatar'); $$('.avatarbtn', p).forEach(function (b) { b.classList.toggle('on', b === t); }); return true; }
+  if (t.hasAttribute('data-plist')) { p._draft.listId = t.getAttribute('data-plist') || null; $$('[data-plist]', p).forEach(function (b) { b.classList.toggle('on', b === t); }); return true; }
+  if (t.id === 'pfSave') { saveProfileDraft(); return true; }
+  if (t.id === 'pfDel') { askDeleteProfile(); return true; }
+  if (t.id === 'pfCancel') { profilesBack(); return true; }
+  return false;
+}
+
 /* A notificação do Android abre o app com o id do lembrete. Na abertura a interface o busca na ponte;
- * com o app já aberto, o Android chama window.sintoniaAbrirLembrete(id). */
+ * com o app já aberto, o Android chama window.sintoniaAbrirLembrete(id).
+ * O id de um lembrete de outro perfil vem como 'p2|<jogo>': entra nesse perfil (sem trocar de lista) e abre o aviso dele. */
 function openLaunchRem(idDireto) {
   var id = idDireto != null ? idDireto : (NATIVO ? window.SintoniaBridge.obterLembreteDeAbertura() : '');
+  var m = /^(p\d+)\|(.+)$/.exec(String(id || ''));
+  if (m) { if (m[1] !== PROFILE && profileById(m[1])) switchProfile(m[1], true); id = m[2]; }
   var r = id && remFor(id);
   if (r) { $('#remind')._rem = r; watchRem(); }
 }
@@ -2880,6 +3106,12 @@ applySubSize();
 var after = null;
 try { after = JSON.parse(sessionStorage.getItem('atl.after') || 'null'); sessionStorage.removeItem('atl.after'); } catch (e) {}
 S.fresh = !!after;
+// o app abre direto no último perfil usado (PROFILE vem de 'atl.profileOn'); se ele tem lista padrão, é ela que abre
+(function () {
+  var p = curProfile();
+  if (p && p.listId && p.listId !== S.listOn && S.lists.some(function (l) { return l.id === p.listId; })) setActive(p.listId);
+})();
+paintProfileBtn();
 var configured = S.cfg.server || S.cfg.m3u;
 go(configured ? 'home' : 'settings');
 // Avisa o Android que a interface iniciou: sem isso, uma interface baixada (OTA) é descartada e o app volta para a do APK.
