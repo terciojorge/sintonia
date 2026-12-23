@@ -681,10 +681,12 @@ function loadXtream() {
     S.host = hosts[i]; S.byKey = {};
     return loadXtreamOn(hosts.length > 1 && i < hosts.length - 1).then(function () {
       if (i) toast('Servidor Principal Indisponível. Usando um Reserva.', 5000);
-      else setTimeout(function () { discoverXtreamAlt(S.xInfo); }, 3000); // login do principal ok: confere os endereços que ele mesmo informa
+      else setTimeout(function () { discoverXtreamAlt(S.xInfo); sugerirUpstreams(); }, 3000); // login do principal ok: confere o que ele informa e só sugere os IPs do cabeçalho
     }, function (e) {
       erros.push(e);
       if (i + 1 < hosts.length) return tenta(i + 1);
+      // mesmo com a carga falha, o cabeçalho do principal ainda pode mostrar um IP para sugerir
+      sugerirUpstreams();
       throw failoverError(erros, hosts.length);
     });
   }
@@ -914,6 +916,99 @@ function discoverXtreamAlt(info) {
   if (!cand.length) return;
   testAndAttach(l, cand, function (x) { return probeXtream(xBaseOf(x.addr), c.user, c.pass); },
     function () { return l.server === c.server && l.user === c.user; }, function (x) { return x.addr; });
+}
+
+/* ---- sugestão de IPs vistos em X-Upstream-Addr ----
+ * Algumas listas passam por uma rede de distribuição, e a resposta traz o IP da máquina que atendeu.
+ * Isso não é um endereço que o fornecedor publicou como reserva: o app só mostra o IP para o usuário decidir.
+ * A consulta ao principal e ao IP sugerido vai sem usuário e sem senha. O login só é enviado se a pessoa
+ * escolher "Usar como Reserva". Os IPs ficam em altSug e nunca entram sozinhos no campo de reservas. */
+var UP_SONDAS = 5;
+function enderecosDoUpstream(txt) {
+  var out = [];
+  String(txt || '').split(',').forEach(function (p) {
+    var m = /^\s*(\d{1,3}(?:\.\d{1,3}){3})(?::(\d{1,5}))?\s*$/.exec(p);
+    if (!m) return;
+    var porta = m[2] || '80', addr = altOne((porta === '443' ? 'https' : 'http') + '://' + m[1] + ':' + porta);
+    if (addr && hostPublico(addr) && out.indexOf(addr) < 0) out.push(addr);
+  });
+  return out;
+}
+function cabecalhoUpstream(base) {
+  return timeoutFetch(xBaseOf(base) + '/player_api.php', { cache: 'no-store' }, 12000).then(function (r) {
+    return enderecosDoUpstream(r && r.headers && r.headers.get ? r.headers.get('X-Upstream-Addr') : '');
+  }).catch(function () { return []; });
+}
+function respondeSemLogin(base) {
+  return timeoutFetch(xBaseOf(base) + '/player_api.php', { cache: 'no-store' }, 8000).then(function (r) {
+    return !!(r && r.status);
+  }).catch(function () { return false; });
+}
+/* sugestões ainda não usadas como principal nem como reserva */
+function sugestoesPendentes(l) {
+  if (!l || l.type !== 'xtream') return [];
+  var known = {};
+  xtreamHosts({ server: l.server, alt: l.alt || '' }).forEach(function (h) { known[h.toLowerCase()] = 1; });
+  return (l.altSug || []).filter(function (a) { return a && !known[xBaseOf(a).toLowerCase()]; });
+}
+function sugerirUpstreams() {
+  var l = S.lists.filter(function (x) { return x.id === S.listOn; })[0], c = S.cfg;
+  if (!l || l.type !== 'xtream' || l.server !== c.server || l.user !== c.user) return Promise.resolve([]);
+  var base = xBaseOf(c.server), achados = [], cadeia = Promise.resolve(), n;
+  for (n = 0; n < UP_SONDAS; n++) {
+    cadeia = cadeia.then(function () {
+      return cabecalhoUpstream(base).then(function (lista) {
+        lista.forEach(function (a) { if (achados.indexOf(a) < 0) achados.push(a); });
+      });
+    });
+  }
+  return cadeia.then(function () {
+    var known = {}; xtreamHosts(c).forEach(function (h) { known[h.toLowerCase()] = 1; });
+    var cand = achados.filter(function (a) { return !known[xBaseOf(a).toLowerCase()]; }).slice(0, ALT_MAX);
+    return cand.reduce(function (p, a) {
+      return p.then(function (ok) { return respondeSemLogin(a).then(function (v) { if (v) ok.push(a); return ok; }); });
+    }, Promise.resolve([]));
+  }).then(function (ok) {
+    if (l.server !== c.server || l.user !== c.user) return [];
+    var antes = sugestoesPendentes(l).join('|'), juntos = sugestoesPendentes(l);
+    ok.forEach(function (a) { if (juntos.indexOf(a) < 0) juntos.push(a); });
+    l.altSug = juntos.slice(0, ALT_MAX); l.altSugAt = Date.now(); save('lists', S.lists);
+    if (S.draft && S.draft.id === l.id) S.draft.altSug = l.altSug;
+    if (S.view === 'settings' && S.setSec === 'lists') {
+      if (!S.draft) renderSettings();
+      else if (S.draft.id === l.id) {
+        var ids = ['l_name', 'l_server', 'l_user', 'l_pass', 'l_m3u', 'l_alt'], vals = {}, foco = document.activeElement && document.activeElement.id;
+        ids.forEach(function (id) { var e = $('#' + id); if (e) vals[id] = e.value; });
+        renderSettings();
+        ids.forEach(function (id) { var e = $('#' + id); if (e && vals[id] != null) e.value = vals[id]; });
+        if (foco && $('#' + foco)) focusEl($('#' + foco));
+      }
+    } else if (S.view === 'home' && S.loadError) { go('home'); focusContent(); }
+    if (l.altSug.length && l.altSug.join('|') !== antes) toast('Há Endereços Sugeridos em Ajustes, Listas', 5000);
+    return l.altSug;
+  });
+}
+/* a pessoa escolheu um IP sugerido: agora sim testa o login e, se a conta passar, grava como reserva */
+function usarSugestao(addr) {
+  var d = S.draft, l = d && d.id ? S.lists.filter(function (x) { return x.id === d.id; })[0] : S.lists.filter(function (x) { return x.id === S.listOn; })[0];
+  addr = altOne(addr);
+  if (!l || !addr) return;
+  var atuais = parseAlt(($('#l_alt') && $('#l_alt').value) || l.alt || '').list;
+  if (atuais.length >= ALT_MAX) { toast('No Máximo ' + ALT_MAX + ' Endereços Secundários'); return; }
+  if (atuais.indexOf(addr) >= 0 || xBaseOf(addr).toLowerCase() === xBaseOf(l.server).toLowerCase()) { toast('Esse Endereço Já Está na Lista'); return; }
+  setBusy('Testando o Endereço Escolhido');
+  probeXtream(xBaseOf(addr), l.user, l.pass).then(function (ok) {
+    setBusy('');
+    if (!ok) { toast('Esse Endereço Não Aceitou a Conta', 5000); if (S.loadError) { go('home'); focusContent(); } return; }
+    atuais.push(addr);
+    l.alt = cleanAlt(atuais, l).join(', ');
+    l.altSug = (l.altSug || []).filter(function (a) { return xBaseOf(a).toLowerCase() !== xBaseOf(addr).toLowerCase(); });
+    save('lists', S.lists);
+    if (S.listOn === l.id) { S.cfg.alt = l.alt; save('cfg', S.cfg); }
+    if (d) { d.alt = l.alt; d.altSug = l.altSug; renderSettings(); var b = $('#l_alt'); if (b) focusEl(b); }
+    toast('Endereço Adicionado às Reservas');
+    if (S.loadError && S.listOn === l.id) reload();
+  });
 }
 
 /* adult groups are found by their name and never mix with the rest of the app */
@@ -2000,7 +2095,9 @@ function setPanel(sec) {
   }
   if (sec === 'lists') {
     if (S.draft) return listForm(S.draft);
+    var ativa = S.lists.filter(function (x) { return x.id === S.listOn; })[0], pend = sugestoesPendentes(ativa);
     return '<h2 class="settitle">Listas</h2>' + (S.lists.length ? S.lists.map(listRow).join('') : '<p class="note">Nenhuma Lista Adicionada</p>') +
+      (pend.length ? '<p class="note">Há ' + pend.length + (pend.length > 1 ? ' endereços sugeridos' : ' endereço sugerido') + ' para a lista em uso. Abra a lista para decidir se usa como reserva.</p>' : '') +
       '<div class="row"><button class="f btn primary" id="openRemote">Adicionar pelo Celular</button><button class="f btn" id="newList">Digitar uma Lista</button>' + (S.lists.length ? '<button class="f btn" id="reload">Recarregar Lista</button>' : '') + '</div>';
   }
   if (sec === 'channels') return '<h2 class="settitle">Canais</h2>' +
@@ -2140,8 +2237,18 @@ function listForm(d) {
     '<div id="xtreamFields"' + (d.type === 'xtream' ? '' : ' class="hidden"') + '>' + field('l_server', 'Servidor (Ex.: http://exemplo.com:8080)', d.server) + field('l_user', 'Usuário', d.user) + field('l_pass', 'Senha', d.pass, true) + '</div>' +
     '<div id="m3uFields"' + (d.type === 'm3u' ? '' : ' class="hidden"') + '>' + field('l_m3u', 'Link da Lista M3U (Colar o Link Completo Preenche Servidor, Usuário e Senha)', d.m3u) + '</div>' +
     field('l_alt', 'Endereços de Servidor Secundários (Opcional · Separe por Vírgula · Tentados na Ordem se o Principal Falhar)', d.alt || '') +
+    htmlSugestoes(d) +
     '<div class="row">' + (d.id === S.listOn ? '' : '<button class="f btn primary" id="listUse">Salvar e Usar Esta Lista</button>') + '<button class="f btn' + (d.id === S.listOn ? ' primary' : '') + '" id="listSave">Salvar</button>' +
     (d.id && d.id !== S.listOn ? '<button class="f btn" id="listDel">Excluir</button>' : '') + '<button class="f btn" id="listCancel">Cancelar</button></div></div>';
+}
+/* IPs sugeridos: aparecem na edição da lista e só viram reserva se a pessoa escolher */
+function htmlSugestoes(d) {
+  var l = d.id ? S.lists.filter(function (x) { return x.id === d.id; })[0] : null, sug = sugestoesPendentes(l || d);
+  if (!sug.length) return '';
+  return '<p class="note">Estes endereços apareceram nas respostas do servidor principal. Eles não entram sozinhos. Se escolher um, a TV testa o login e só então grava como reserva.</p>' +
+    sug.map(function (a) {
+      return '<div class="setrow"><span class="setlabel">' + esc(a) + '</span><button class="f btn" data-usar-sug="' + esc(a) + '">Usar como Reserva</button></div>';
+    }).join('');
 }
 function openDraft(d) { if (S.view !== 'settings') go('settings'); S.setSec = 'lists'; S.draft = d; renderSettings(); focusEl($('#l_name')); }
 function newDraft() { return { id: null, name: '', type: 'xtream', server: '', user: '', pass: '', m3u: '', alt: '' }; }
@@ -2229,7 +2336,8 @@ function go(view) {
   $('#viewTitle').textContent = view === 'home' ? homeTitle() : TITLES[view];
   if (view === 'games') { renderGames(); status(''); return; }
   if (view !== 'settings' && !S.loaded) {
-    $('#content').innerHTML = S.loadError ? '<div class="empty">Não Consegui Carregar Sua Lista: ' + esc(S.loadError) + '<br>Ela Continua Salva.</div><button class="f btn primary" id="reload">Tentar de Novo</button>'
+    var ativaFalha = S.lists.filter(function (x) { return x.id === S.listOn; })[0];
+    $('#content').innerHTML = S.loadError ? '<div class="empty">Não Consegui Carregar Sua Lista: ' + esc(S.loadError) + '<br>Ela Continua Salva.</div><button class="f btn primary" id="reload">Tentar de Novo</button>' + htmlSugestoes(ativaFalha || {})
       : '<div class="empty">Nenhuma Lista Carregada Ainda.<br>Adicione Sua Lista pelo Celular, com Login Xtream ou Link M3U.</div><button class="f btn primary" data-go="settings">Adicionar Lista</button>';
     return;
   }
@@ -4039,6 +4147,7 @@ document.addEventListener('click', function (e) {
   if (t.id === 'rateSrc') { pickRateSrc(); return; }
   if (t.hasAttribute('data-sec')) { showSec(t.getAttribute('data-sec')); focusPanel(); return; }
   if (t.id === 'newList') { openDraft(newDraft()); return; }
+  if (t.hasAttribute('data-usar-sug')) { usarSugestao(t.getAttribute('data-usar-sug')); return; }
   if (t.hasAttribute('data-list')) { openDraft(JSON.parse(JSON.stringify(S.lists.filter(function (x) { return x.id === t.getAttribute('data-list'); })[0]))); return; }
   if (t.hasAttribute('data-use')) { activateList(t.getAttribute('data-use')); return; }
   if (t.hasAttribute('data-ltype')) {
@@ -4337,5 +4446,5 @@ if (configured) {
   }, function (e) { S.fresh = false; loadFailed(e); });
 }
 
-window.__atl = { S: S, P: P, go: go, showSec: showSec, loadAll: loadAll, groupChannels: groupChannels, regroupLive: regroupLive, buildQueue: buildQueue, markBad: markBad, isBad: isBad, chanKey: chanKey, countryOf: countryOf, openVersion: openVersion, nextAttempt: nextAttempt, isFav: isFav, toggleFav: toggleFav, parseAlt: parseAlt, listId: listId, discoverAlt: discoverAlt, discoverXtreamAlt: discoverXtreamAlt, m3uLinks: m3uLinks, xtreamHosts: xtreamHosts, retime: retime, toSrt: toSrt, shortGroup: shortGroup, reload: reload, genCover: genCover, catIsAdult: catIsAdult, useExtSubs: useExtSubs, syncMenu: syncMenu, subsMenu: subsMenu, gearMenu: gearMenu, searchOnlineSubs: searchOnlineSubs, autoSub: autoSub, linkSubMenu: linkSubMenu, subsOff: subsOff, selectEmbeddedSub: selectEmbeddedSub, marcarPonto: marcarPonto, corrigirDrift: corrigirDrift, decodificarLegenda: decodificarLegenda, pickChannel: pickChannel, askResume: askResume, fetchEps: fetchEps, epTitle: epTitle, parseM3U: parseM3U, parseLink: parseLink, quality: quality, channelBase: channelBase, parseSubs: parseSubs, cleanTitle: cleanTitle, lerJogosDoSite: lerJogosDoSite, tvSiteGames: tvSiteGames, play: play, showQR: showQR, receiveList: receiveList, mascaraChave: mascaraChave, groupVod: groupVod, regroupVod: regroupVod, groupKind: groupKind, vodBase: vodBase, sameShow: sameShow, pickMain: pickMain, chooseVersion: chooseVersion, noteWatched: noteWatched, aliasKeys: aliasKeys, posAny: posAny, posDelete: posDelete, posSetAll: posSetAll, playList: playList, epPlay: epPlay, toggleSeason: toggleSeason, genresOf: genresOf, relMatch: relMatch, pickVersion: pickVersion, openDetail: openDetail, histFor: histFor, histUniq: histUniq, updateHist: updateHist, finish: finish, itemsFor: itemsFor, searched: searched, shown: shown, refreshMains: refreshMains, closePlayer: closePlayer, video: function () { return video; } };
+window.__atl = { S: S, P: P, go: go, showSec: showSec, loadAll: loadAll, groupChannels: groupChannels, regroupLive: regroupLive, buildQueue: buildQueue, markBad: markBad, isBad: isBad, chanKey: chanKey, countryOf: countryOf, openVersion: openVersion, nextAttempt: nextAttempt, isFav: isFav, toggleFav: toggleFav, parseAlt: parseAlt, listId: listId, discoverAlt: discoverAlt, discoverXtreamAlt: discoverXtreamAlt, sugerirUpstreams: sugerirUpstreams, enderecosDoUpstream: enderecosDoUpstream, sugestoesPendentes: sugestoesPendentes, usarSugestao: usarSugestao, m3uLinks: m3uLinks, xtreamHosts: xtreamHosts, retime: retime, toSrt: toSrt, shortGroup: shortGroup, reload: reload, genCover: genCover, catIsAdult: catIsAdult, useExtSubs: useExtSubs, syncMenu: syncMenu, subsMenu: subsMenu, gearMenu: gearMenu, searchOnlineSubs: searchOnlineSubs, autoSub: autoSub, linkSubMenu: linkSubMenu, subsOff: subsOff, selectEmbeddedSub: selectEmbeddedSub, marcarPonto: marcarPonto, corrigirDrift: corrigirDrift, decodificarLegenda: decodificarLegenda, pickChannel: pickChannel, askResume: askResume, fetchEps: fetchEps, epTitle: epTitle, parseM3U: parseM3U, parseLink: parseLink, quality: quality, channelBase: channelBase, parseSubs: parseSubs, cleanTitle: cleanTitle, lerJogosDoSite: lerJogosDoSite, tvSiteGames: tvSiteGames, play: play, showQR: showQR, receiveList: receiveList, mascaraChave: mascaraChave, groupVod: groupVod, regroupVod: regroupVod, groupKind: groupKind, vodBase: vodBase, sameShow: sameShow, pickMain: pickMain, chooseVersion: chooseVersion, noteWatched: noteWatched, aliasKeys: aliasKeys, posAny: posAny, posDelete: posDelete, posSetAll: posSetAll, playList: playList, epPlay: epPlay, toggleSeason: toggleSeason, genresOf: genresOf, relMatch: relMatch, pickVersion: pickVersion, openDetail: openDetail, histFor: histFor, histUniq: histUniq, updateHist: updateHist, finish: finish, itemsFor: itemsFor, searched: searched, shown: shown, refreshMains: refreshMains, closePlayer: closePlayer, video: function () { return video; } };
 })();
